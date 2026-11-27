@@ -231,8 +231,18 @@ public:
         LocalTensor<float> groupMaximum = BeginProbabilityGroup(runInfo); // 判断当前是否是一个新的group， 取当前group的max
         LocalTensor<uint8_t> byteIndices = pNd2NzIdx_.Get<uint8_t>();
         LocalTensor<uint16_t> halfwordIndices = pNd2NzHalfwordIdx_.Get<uint16_t>();
-        Duplicate<uint32_t>(packedQuantP.ReinterpretCast<uint32_t>(), 0, P_PACK_BYTES / sizeof(uint32_t));
-        Duplicate<float>(taskExponent, Mxfp4Api::INVALID_GROUP_EXPONENT, TASK_GROUP_MAX_ELEMENTS);
+        bool overwritesProbability = false;
+        if constexpr (USE_DN) {
+            const int64_t firstQuery = static_cast<int64_t>(runInfo.gS1Idx) + firstRow + runInfo.causalOffset;
+            const int64_t lastKey = static_cast<int64_t>(runInfo.s2Idx) + s2BaseSize - 1;
+            overwritesProbability = validRows != 0 && runInfo.actSingleLoopS2Size == s2BaseSize &&
+                (!HAS_MASK || firstQuery >= lastKey);
+        }
+        if (!overwritesProbability) {
+            Duplicate<uint32_t>(packedQuantP.ReinterpretCast<uint32_t>(), 0, P_PACK_BYTES / sizeof(uint32_t));
+            Duplicate<float>(taskExponent, Mxfp4Api::INVALID_GROUP_EXPONENT, TASK_GROUP_MAX_ELEMENTS);
+        }
+        // BeginProbabilityGroup can initialize the running maximum even for an overwrite task.
         PipeBarrier<PIPE_V>();
         for (uint32_t chunkOffset = 0; chunkOffset < runInfo.actSingleLoopS2Size; chunkOffset += s2SplitSize) {
             const uint32_t scoreSlot = scoreSequence_++ % CrossBufferType::SCORE_SLOT_COUNT;

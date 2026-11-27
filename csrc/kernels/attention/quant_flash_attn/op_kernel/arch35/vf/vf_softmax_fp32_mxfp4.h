@@ -84,7 +84,6 @@ __simd_vf__ inline void SoftmaxDnResidentEightVf(__ubuf__ uint8_t* packedPUb,
 {
     MaskReg preg_135 = CreateMask<float, MaskPattern::ALL>();
     MaskReg preg_all_16bit = CreateMask<uint16_t, MaskPattern::ALL>();
-    MaskReg preg_all_8bit = CreateMask<uint8_t, MaskPattern::ALL>();
     MaskReg group_hasvalid = CreateMask<float, MaskPattern::ALL>();
     RegTensor<float> src0, src1, src2, src3, src4, src5, src6, src7;
     RegTensor<float> maximum0, maximum1, maximum2, maximum3, curr_group_max, global_group_max;
@@ -171,17 +170,15 @@ __simd_vf__ inline void SoftmaxDnResidentEightVf(__ubuf__ uint8_t* packedPUb,
             DeInterleave(src_bf16_2, src_bf16_3, src_bf16_2, src_bf16_3);
             Cast<float4_e2m1x2_t, bfloat16_t, MXFP4_CAST_ZERO>(quant_3, src_bf16_2, preg_all_16bit);
 
-            // Each FP4 cast writes one packed byte per 32-bit lane. Two fixed
-            // deinterleave stages compact the four Q64 column pairs into 256B.
-            DeInterleave(reinterpret_cast<RegTensor<uint16_t>&>(quant_0), reinterpret_cast<RegTensor<uint16_t>&>(quant_1),
-                reinterpret_cast<RegTensor<uint16_t>&>(quant_0), reinterpret_cast<RegTensor<uint16_t>&>(quant_1));
-            DeInterleave(reinterpret_cast<RegTensor<uint16_t>&>(quant_2), reinterpret_cast<RegTensor<uint16_t>&>(quant_3),
-                reinterpret_cast<RegTensor<uint16_t>&>(quant_2), reinterpret_cast<RegTensor<uint16_t>&>(quant_3));
-            DeInterleave(reinterpret_cast<RegTensor<uint8_t>&>(quant_0), reinterpret_cast<RegTensor<uint8_t>&>(quant_2),
-                reinterpret_cast<RegTensor<uint8_t>&>(quant_0), reinterpret_cast<RegTensor<uint8_t>&>(quant_2));
-
-
-            StoreAlign(packedPUb + (group * 32 + 24) * 32, reinterpret_cast<RegTensor<uint8_t>&>(quant_0), preg_all_8bit);
+            __ubuf__ int8_t* blockP = reinterpret_cast<__ubuf__ int8_t*>(packedPUb + (group * 32 + 24) * 32);
+            StoreAlign<int8_t, StoreDist::DIST_PACK4_B32>(blockP,
+                reinterpret_cast<RegTensor<int8_t>&>(quant_0), preg_135);
+            StoreAlign<int8_t, StoreDist::DIST_PACK4_B32>(blockP + 64,
+                reinterpret_cast<RegTensor<int8_t>&>(quant_1), preg_135);
+            StoreAlign<int8_t, StoreDist::DIST_PACK4_B32>(blockP + 128,
+                reinterpret_cast<RegTensor<int8_t>&>(quant_2), preg_135);
+            StoreAlign<int8_t, StoreDist::DIST_PACK4_B32>(blockP + 192,
+                reinterpret_cast<RegTensor<int8_t>&>(quant_3), preg_135);
         for (uint16_t block = 0; block < 3; ++block) {
             LoadAlign(src0, scoreUb + (group * 32 + block * 8 + 0) * 64);
             LoadAlign(src1, scoreUb + (group * 32 + block * 8 + 1) * 64);
@@ -230,20 +227,32 @@ __simd_vf__ inline void SoftmaxDnResidentEightVf(__ubuf__ uint8_t* packedPUb,
             DeInterleave(src_bf16_2, src_bf16_3, src_bf16_2, src_bf16_3);
             Cast<float4_e2m1x2_t, bfloat16_t, MXFP4_CAST_ZERO>(quant_3, src_bf16_2, preg_all_16bit);
 
-            // Each FP4 cast writes one packed byte per 32-bit lane. Two fixed
-            // deinterleave stages compact the four Q64 column pairs into 256B.
-            DeInterleave(reinterpret_cast<RegTensor<uint16_t>&>(quant_0), reinterpret_cast<RegTensor<uint16_t>&>(quant_1),
-                reinterpret_cast<RegTensor<uint16_t>&>(quant_0), reinterpret_cast<RegTensor<uint16_t>&>(quant_1));
-            DeInterleave(reinterpret_cast<RegTensor<uint16_t>&>(quant_2), reinterpret_cast<RegTensor<uint16_t>&>(quant_3),
-                reinterpret_cast<RegTensor<uint16_t>&>(quant_2), reinterpret_cast<RegTensor<uint16_t>&>(quant_3));
-            DeInterleave(reinterpret_cast<RegTensor<uint8_t>&>(quant_0), reinterpret_cast<RegTensor<uint8_t>&>(quant_2),
-                reinterpret_cast<RegTensor<uint8_t>&>(quant_0), reinterpret_cast<RegTensor<uint8_t>&>(quant_2));
-
-
-            StoreAlign(packedPUb + (group * 32 + block * 8) * 32, reinterpret_cast<RegTensor<uint8_t>&>(quant_0), preg_all_8bit);
+            __ubuf__ int8_t* blockP = reinterpret_cast<__ubuf__ int8_t*>(packedPUb + (group * 32 + block * 8) * 32);
+            StoreAlign<int8_t, StoreDist::DIST_PACK4_B32>(blockP,
+                reinterpret_cast<RegTensor<int8_t>&>(quant_0), preg_135);
+            StoreAlign<int8_t, StoreDist::DIST_PACK4_B32>(blockP + 64,
+                reinterpret_cast<RegTensor<int8_t>&>(quant_1), preg_135);
+            StoreAlign<int8_t, StoreDist::DIST_PACK4_B32>(blockP + 128,
+                reinterpret_cast<RegTensor<int8_t>&>(quant_2), preg_135);
+            StoreAlign<int8_t, StoreDist::DIST_PACK4_B32>(blockP + 192,
+                reinterpret_cast<RegTensor<int8_t>&>(quant_3), preg_135);
         }
     }
     StoreAlign(globalMaxUb, global_group_max, preg_135);
+}
+
+template <uint32_t TaskN, bool HasMask>
+__simd_callee__ inline void StoreDnGroupExponent(__ubuf__ float* destination, RegTensor<float>& exponent,
+    RegTensor<float>& invalid, MaskReg& valid, MaskReg& allRows)
+{
+    if constexpr (TaskN == 128 && !HasMask) {
+        // Full tasks skip the buffer fill, so explicitly write the invalid sentinel as well.
+        RegTensor<float> storedExponent;
+        Select(storedExponent, exponent, invalid, valid);
+        StoreAlign(destination, storedExponent, allRows);
+    } else {
+        StoreAlign(destination, exponent, valid);
+    }
 }
 
 // DN：固定 Q64；当前业务 (ChunkN,TaskN) 为 (128,256) 或 (128,128)。
@@ -256,7 +265,8 @@ __simd_vf__ inline void SoftmaxDnResidentEightVf(__ubuf__ uint8_t* packedPUb,
 // 输入/输出 globalMaxUb：[64] FP32累计指数；ResetGroupMax=true 时重新初始化，否则与历史值合并。
 // scoreScale 为attention缩放；causal可见条件为 kvIndex<=queryRow+causalMaskLine（HasMask=true）。
 // validQueryRows 当前仅保留接口，DN始终计算64行；要求0<validKvTokens<=ChunkN，空chunk由调用方跳过。
-// alignedKvTokens32/64 分别为有效KV数量向32/64对齐；调用方预清零P并将小组指数初始化为无效哨兵。
+// alignedKvTokens32/64 分别为有效KV数量向32/64对齐。完全可见的 S128 task 覆盖整个 P 与指数缓冲区。
+// 其余 task 由调用方预清零 P 并将小组指数初始化为无效哨兵。
 template <uint32_t ChunkN = 128, uint32_t TaskN = 256,
           bool HasMask = true, QuantSchema QUANT_SCHEMA = QuantSchema::CX_DELTA_QUANT,
           bool ResetGroupMax = false, bool ScorePreScaled = false>
@@ -394,7 +404,7 @@ __simd_vf__ inline void SoftmaxQuantizeDnChunkFp32Vf(
     }
     // 使用MERGING模式，避免清零
     Max<float, MaskMergeMode::MERGING>(global_group_max, global_group_max, curr_group_max, group_hasvalid);
-    StoreAlign<float, Reg::StoreDist::DIST_NORM_B32>(groupMaxUb, curr_group_max, group_hasvalid);
+    StoreDnGroupExponent<TaskN, HasMask>(groupMaxUb, curr_group_max, vreg_min, group_hasvalid, preg_135);
 
     if constexpr (QUANT_SCHEMA != QuantSchema::OCP_QUANT) {
         Muls(curr_group_max, curr_group_max, MXFP4_LN2, preg_135); // k_g*ln2
@@ -512,7 +522,8 @@ __simd_vf__ inline void SoftmaxQuantizeDnChunkFp32Vf(
             Truncate<float, RoundMode::CAST_FLOOR>(next_group_max, next_group_max, preg_135);
         }
         Max<float, MaskMergeMode::MERGING>(global_group_max, global_group_max, next_group_max, group_hasvalid);
-        StoreAlign<float, Reg::StoreDist::DIST_NORM_B32>(groupMaxUb + ((i + 1) * VEC1_ROWS), next_group_max, group_hasvalid);
+        StoreDnGroupExponent<TaskN, HasMask>(groupMaxUb + (i + 1) * VEC1_ROWS,
+            next_group_max, vreg_min, group_hasvalid, preg_135);
 
         if constexpr (QUANT_SCHEMA != QuantSchema::OCP_QUANT) {
             if constexpr (QUANT_SCHEMA == QuantSchema::CX_DELTA_QUANT) {
