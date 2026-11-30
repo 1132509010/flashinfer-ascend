@@ -143,13 +143,9 @@ public:
         tPipe_->InitBuffer(globalCurrentMax_, GROUP_MAX_SLOTS * VEC_ROWS * sizeof(float));
         tPipe_->InitBuffer(globalOldMax_, VEC_ROWS * sizeof(float));
         tPipe_->InitBuffer(alphaUpdate_, GROUP_MAX_SLOTS * VEC_ROWS * sizeof(float));
-        tPipe_->InitBuffer(pNd2NzIdx_, 256);
-        tPipe_->InitBuffer(pNd2NzHalfwordIdx_, 256);
         tPipe_->InitBuffer(pBuffers_[0], P_PACK_BYTES);
         tPipe_->InitBuffer(pBuffers_[1], P_PACK_BYTES);
         tPipe_->InitBuffer(tempCommBuf_, GetTransientUbSize());
-        // Fixed-lane packing no longer reads the legacy index tables. Keep
-        // their reserved regions so this change does not move any UB view.
     }
 
     static __aicore__ inline constexpr uint32_t GetCrossBufferBytes()
@@ -161,7 +157,7 @@ public:
     {
         return VEC_ROWS * dVBaseSize * sizeof(float) + 2 * VEC_ROWS * sizeof(float) +
             TASK_GROUP_MAX_ELEMENTS * PRELOAD_N * sizeof(float) +
-            2 * GROUP_MAX_SLOTS * VEC_ROWS * sizeof(float) + 512 + P_SLOT_COUNT * P_PACK_BYTES;
+            2 * GROUP_MAX_SLOTS * VEC_ROWS * sizeof(float) + P_SLOT_COUNT * P_PACK_BYTES;
     }
 
     static __aicore__ inline constexpr uint32_t GetFdReuseUbOffset()
@@ -229,8 +225,6 @@ public:
         LocalTensor<uint8_t> packedQuantP = pBuffers_[probabilitySlot].Get<uint8_t>();
         LocalTensor<float> taskExponent = taskGroupMax_.Get<float>()[taskSlot * TASK_GROUP_MAX_ELEMENTS]; // 取对应的max存储位置
         LocalTensor<float> groupMaximum = BeginProbabilityGroup(runInfo); // 判断当前是否是一个新的group， 取当前group的max
-        LocalTensor<uint8_t> byteIndices = pNd2NzIdx_.Get<uint8_t>();
-        LocalTensor<uint16_t> halfwordIndices = pNd2NzHalfwordIdx_.Get<uint16_t>();
         bool overwritesProbability = false;
         if constexpr (USE_DN) {
             const int64_t firstQuery = static_cast<int64_t>(runInfo.gS1Idx) + firstRow + runInfo.causalOffset;
@@ -261,18 +255,18 @@ public:
                 if constexpr (USE_DN) {
                     if (ENABLE_QF322F32_PRE && CrossBufferType::CanScaleInFixpipe(params.scoreScale)) {
                         Mxfp4Api::SoftmaxDnChunkFp32<s2SplitSize, s2BaseSize, HAS_MASK, QUANT_SCHEMA, true>(
-                            packedQuantP, taskExponent, groupMaximum, score, byteIndices, halfwordIndices, params);
+                            packedQuantP, taskExponent, groupMaximum, score, params);
                     } else {
                         Mxfp4Api::SoftmaxDnChunkFp32<s2SplitSize, s2BaseSize, HAS_MASK, QUANT_SCHEMA, false>(
-                            packedQuantP, taskExponent, groupMaximum, score, byteIndices, halfwordIndices, params);
+                            packedQuantP, taskExponent, groupMaximum, score, params);
                     }
                 } else {
                     if (ENABLE_QF322F32_PRE && CrossBufferType::CanScaleInFixpipe(params.scoreScale)) {
                         Mxfp4Api::SoftmaxNdChunkFp32<s2SplitSize, s2BaseSize, HAS_MASK, QUANT_SCHEMA, true>(
-                            packedQuantP, taskExponent, groupMaximum, score, byteIndices, halfwordIndices, params);
+                            packedQuantP, taskExponent, groupMaximum, score, params);
                     } else {
                         Mxfp4Api::SoftmaxNdChunkFp32<s2SplitSize, s2BaseSize, HAS_MASK, QUANT_SCHEMA, false>(
-                            packedQuantP, taskExponent, groupMaximum, score, byteIndices, halfwordIndices, params);
+                            packedQuantP, taskExponent, groupMaximum, score, params);
                     }
                 }
                 PipeBarrier<PIPE_V>();
@@ -400,8 +394,6 @@ private:
     TBuf<TPosition::VECCALC> globalCurrentMax_; // 每行的最大值，当前块的结果
     TBuf<TPosition::VECCALC> globalOldMax_; // 每行的最大值，旧的块的结果
     TBuf<TPosition::VECCALC> alphaUpdate_; // 用于更新 O
-    TBuf<TPosition::VECCALC> pNd2NzIdx_; // Reserved legacy index view; fixed packing does not read it.
-    TBuf<TPosition::VECCALC> pNd2NzHalfwordIdx_; // Reserved to keep the verified UB layout stable.
     TBuf<TPosition::VECCALC> pBuffers_[P_SLOT_COUNT]; // 每槽保存一个 task 的本 AIV FP4 P
     TBuf<TPosition::VECCALC> tempCommBuf_; // Pscale 编码、输出转换和统计，不与 P 双槽混用
     GroupOwner groupOwners_[GROUP_MAX_SLOTS];

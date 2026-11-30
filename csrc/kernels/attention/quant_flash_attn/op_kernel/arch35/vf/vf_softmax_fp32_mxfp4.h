@@ -52,29 +52,6 @@ struct SoftmaxFp32Mxfp4Params {
     float scoreScale;     // attention scale，只应用一次。
 };
 
-// BF16 索引将偶奇交错恢复为两列 Q64；字节索引将四路 FP4 合并结果恢复为八列 Q64。
-// 字节索引前 64 项仍为 4*i，ND 路径用此前缀压紧单路 FP4。
-__simd_vf__ inline void InitProbabilityPackingIndicesVf(__ubuf__ uint8_t* byteIndices,
-                                                       __ubuf__ uint16_t* halfwordIndices)
-{
-    RegTensor<uint8_t> byteOffsets, bytePart;
-    RegTensor<uint16_t> halfwordOffsets, halfwordRows, halfwordParity;
-    MaskReg allBytes = CreateMask<uint8_t, MaskPattern::ALL>();
-    MaskReg allHalfwords = CreateMask<uint16_t, MaskPattern::ALL>();
-    Arange(reinterpret_cast<RegTensor<int8_t>&>(byteOffsets), static_cast<int8_t>(0));
-    ShiftRights(bytePart, byteOffsets, static_cast<int16_t>(6), allBytes);
-    ShiftLefts(byteOffsets, byteOffsets, static_cast<int16_t>(2), allBytes);
-    Or(byteOffsets, byteOffsets, bytePart, allBytes);
-    StoreAlign(byteIndices, byteOffsets, allBytes);
-    Arange(reinterpret_cast<RegTensor<int16_t>&>(halfwordOffsets), static_cast<int16_t>(0));
-    ShiftLefts(halfwordRows, halfwordOffsets, static_cast<int16_t>(10), allHalfwords);
-    ShiftRights(halfwordRows, halfwordRows, static_cast<int16_t>(10), allHalfwords);
-    ShiftLefts(halfwordRows, halfwordRows, static_cast<int16_t>(1), allHalfwords);
-    ShiftRights(halfwordParity, halfwordOffsets, static_cast<int16_t>(6), allHalfwords);
-    Or(halfwordOffsets, halfwordRows, halfwordParity, allHalfwords);
-    StoreAlign(halfwordIndices, halfwordOffsets, allHalfwords);
-}
-
 // Full DN chunks retain only the last eight columns during the S32 max pass.
 // Tail/causal chunks use the general path; this path has no additional UB.
 template <uint32_t ChunkN, QuantSchema QUANT_SCHEMA, bool ScorePreScaled>
@@ -258,7 +235,6 @@ __simd_callee__ inline void StoreDnGroupExponent(__ubuf__ float* destination, Re
 // DN：固定 Q64；当前业务 (ChunkN,TaskN) 为 (128,256) 或 (128,128)。
 // 模板要求 ChunkN>0、ChunkN/TaskN 均为64倍数且 ChunkN<=TaskN；TaskN 为完整task容量。
 // 输入/原位暂存 scoreUb：[ChunkN,64] FP32，内部会写入尾部mask及causal mask后的score。
-// ByteIdxUb/HalfIdxUb 保留包装接口兼容；固定 DeInterleave/PACK4 打包不读取索引表。
 // 输出 packedPUb：完整task的物理布局为 [TaskN,32] 字节，每个KV位置包含64个Q行的打包FP4。
 // 输出 groupMaxUb：完整task的 [TaskN/32,64] FP32小组指数（非原始score最大值）。
 // packedPUb/groupMaxUb 均由调用方提前偏移到当前chunk起点；VF内从局部偏移0开始写。
@@ -275,8 +251,6 @@ __simd_vf__ inline void SoftmaxQuantizeDnChunkFp32Vf(
     __ubuf__ float* groupMaxUb,
     __ubuf__ float* globalMaxUb,
     __ubuf__ float* scoreUb,
-    __ubuf__ uint8_t* ByteIdxUb,
-    __ubuf__ uint16_t* HalfIdxUb,
     float scoreScale,
     int32_t causalMaskLine,
     uint32_t validQueryRows,
@@ -284,7 +258,6 @@ __simd_vf__ inline void SoftmaxQuantizeDnChunkFp32Vf(
     uint16_t alignedKvTokens32,
     uint16_t alignedKvTokens64)
 {
-    static_assert(VEC1_ROWS == VEC1_ROWS, "DN VF requires Q64");
     static_assert(ChunkN > 0 && ChunkN % 64 == 0 && ChunkN <= TaskN && TaskN % 64 == 0,
                   "DN VF requires complete S64 storage blocks");
     // 有效 Q 行由输出阶段裁剪；本 VF 始终计算完整 Q64。
@@ -507,7 +480,6 @@ __simd_vf__ inline void SoftmaxQuantizeDnChunkFp32Vf(
 
         }
 
-        StoreAlign<float, Reg::StoreDist::DIST_NORM_B32>(globalMaxUb, global_group_max, preg_135);
         Compares<float, CMPMODE::GT>(
             group_hasvalid, next_group_max, INVALID_GROUP_EXPONENT, preg_135); // 避免全组都是最小值的情况
 
@@ -622,7 +594,6 @@ __simd_vf__ inline void SoftmaxQuantizeDnChunkFp32Vf(
 // ND：S64块在外、Q行四行交错展开，末尾0~3行单独处理；每个AIV至多64个Q行。
 // 当前业务 (ChunkN,TaskN) 为 (128,256) 或 (64,128)；模板要求 ChunkN为64或128倍数且整除TaskN。
 // 输入 scoreUb：[64,ChunkN] FP32；scoreScale 为attention缩放。
-// ByteIdxUb/HalfIdxUb 保留包装接口兼容；固定 DeInterleave/PACK4 打包不读取索引表。
 // 输出 packedPUb：完整task的物理布局为 [TaskN/64,64,32] 字节，每行32B对应连续64个KV的打包FP4。
 // 输出 groupMaxUb：[64,TaskN/32] FP32小组指数（非原始score最大值）；两输出指针均指向完整task起点。
 // chunkKvOffset 指定当前chunk在task内的KV偏移，须按64对齐且 chunkKvOffset+ChunkN<=TaskN。
@@ -634,7 +605,7 @@ template <uint32_t ChunkN, uint32_t TaskN,
           bool HasMask, QuantSchema QUANT_SCHEMA = QuantSchema::CX_DELTA_QUANT, bool ScorePreScaled = false>
 __simd_vf__ inline void SoftmaxQuantizeNdChunkFp32Vf(
     __ubuf__ uint8_t* packedPUb, __ubuf__ float* groupMaxUb, __ubuf__ float* globalMaxUb,
-    __ubuf__ float* scoreUb, __ubuf__ uint8_t* ByteIdxUb, __ubuf__ uint16_t* HalfIdxUb,
+    __ubuf__ float* scoreUb,
     float scoreScale, uint32_t validQueryRows, uint32_t validKvTokens, uint32_t chunkKvOffset,
     float causalFirstRow, float causalRowStep)
 {
@@ -934,8 +905,7 @@ __aicore__ inline float GetCausalFirstVisibleRow(const SoftmaxFp32Mxfp4Params& p
 template <uint32_t ChunkN, uint32_t TaskN, bool HasMask, QuantSchema QUANT_SCHEMA = QuantSchema::CX_DELTA_QUANT, bool ScorePreScaled = false>
 __aicore__ inline void SoftmaxDnChunkFp32(const LocalTensor<uint8_t>& packedProbability,
     const LocalTensor<float>& taskGroupExponent, const LocalTensor<float>& runningGroupMaximum,
-    const LocalTensor<float>& score, const LocalTensor<uint8_t>& byteIndices,
-    const LocalTensor<uint16_t>& halfwordIndices, const SoftmaxFp32Mxfp4Params& params)
+    const LocalTensor<float>& score, const SoftmaxFp32Mxfp4Params& params)
 {
     // 空 chunk 不进入 VF，避免 GROUP_COUNT - 1 下溢。
     if (params.validN == 0) {
@@ -947,7 +917,7 @@ __aicore__ inline void SoftmaxDnChunkFp32(const LocalTensor<uint8_t>& packedProb
         if (firstQuery >= lastKey) {
             // Every real key is visible to every Q row; retain the KV-tail mask only.
             SoftmaxDnChunkFp32<ChunkN, TaskN, false, QUANT_SCHEMA, ScorePreScaled>(packedProbability,
-                taskGroupExponent, runningGroupMaximum, score, byteIndices, halfwordIndices, params);
+                taskGroupExponent, runningGroupMaximum, score, params);
             return;
         }
     }
@@ -976,7 +946,6 @@ __aicore__ inline void SoftmaxDnChunkFp32(const LocalTensor<uint8_t>& packedProb
     SoftmaxQuantizeDnChunkFp32Vf<ChunkN, TaskN, HasMask, QUANT_SCHEMA, false, ScorePreScaled>(
         chunkProbability, chunkExponent, (__ubuf__ float*)runningGroupMaximum.GetPhyAddr(),
         (__ubuf__ float*)score.GetPhyAddr(),
-        (__ubuf__ uint8_t*)byteIndices.GetPhyAddr(), (__ubuf__ uint16_t*)halfwordIndices.GetPhyAddr(),
         params.scoreScale, static_cast<int32_t>(causalMaskLine), params.validRows, params.validN,
         alignedKv32, alignedKv64);
 }
@@ -984,8 +953,7 @@ __aicore__ inline void SoftmaxDnChunkFp32(const LocalTensor<uint8_t>& packedProb
 template <uint32_t ChunkN, uint32_t TaskN, bool HasMask, QuantSchema QUANT_SCHEMA = QuantSchema::CX_DELTA_QUANT, bool ScorePreScaled = false>
 __aicore__ inline void SoftmaxNdChunkFp32(const LocalTensor<uint8_t>& packedProbability,
     const LocalTensor<float>& taskGroupExponent, const LocalTensor<float>& runningGroupMaximum,
-    const LocalTensor<float>& score, const LocalTensor<uint8_t>& byteIndices,
-    const LocalTensor<uint16_t>& halfwordIndices, const SoftmaxFp32Mxfp4Params& params)
+    const LocalTensor<float>& score, const SoftmaxFp32Mxfp4Params& params)
 {
     if constexpr (HasMask) {
         const int64_t lastKey = static_cast<int64_t>(params.kvStart) + params.validN - 1;
@@ -993,14 +961,13 @@ __aicore__ inline void SoftmaxNdChunkFp32(const LocalTensor<uint8_t>& packedProb
             params.causalOffset;
         if (params.validN != 0 && firstQuery >= lastKey) { // 在第一个query能看到所有的kv时，在causal也不需要mask
             SoftmaxNdChunkFp32<ChunkN, TaskN, false, QUANT_SCHEMA, ScorePreScaled>(packedProbability,
-                taskGroupExponent, runningGroupMaximum, score, byteIndices, halfwordIndices, params);
+                taskGroupExponent, runningGroupMaximum, score, params);
             return;
         }
     }
     SoftmaxQuantizeNdChunkFp32Vf<ChunkN, TaskN, HasMask, QUANT_SCHEMA, ScorePreScaled>(
         (__ubuf__ uint8_t*)packedProbability.GetPhyAddr(), (__ubuf__ float*)taskGroupExponent.GetPhyAddr(),
         (__ubuf__ float*)runningGroupMaximum.GetPhyAddr(), (__ubuf__ float*)score.GetPhyAddr(),
-        (__ubuf__ uint8_t*)byteIndices.GetPhyAddr(), (__ubuf__ uint16_t*)halfwordIndices.GetPhyAddr(),
         params.scoreScale, params.validRows, params.validN, params.s2Offset,
         GetCausalFirstVisibleRow<ChunkN>(params), static_cast<float>(params.qGroupSize));
 }
