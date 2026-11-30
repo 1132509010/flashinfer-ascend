@@ -156,15 +156,14 @@ __simd_vf__ inline void SoftmaxDnResidentEightVf(__ubuf__ uint8_t* packedPUb,
                 reinterpret_cast<RegTensor<int8_t>&>(quant_2), preg_135);
             StoreAlign<int8_t, StoreDist::DIST_PACK4_B32>(blockP + 192,
                 reinterpret_cast<RegTensor<int8_t>&>(quant_3), preg_135);
+        // Match the even/odd Q rows of both columns returned by each dual load.
+        RegTensor<float> evenRowRef, oddRowRef;
+        DeInterleave(evenRowRef, oddRowRef, curr_group_max, curr_group_max);
         for (uint16_t block = 0; block < 3; ++block) {
-            LoadAlign(src0, scoreUb + (group * 32 + block * 8 + 0) * 64);
-            LoadAlign(src1, scoreUb + (group * 32 + block * 8 + 1) * 64);
-            LoadAlign(src2, scoreUb + (group * 32 + block * 8 + 2) * 64);
-            LoadAlign(src3, scoreUb + (group * 32 + block * 8 + 3) * 64);
-            LoadAlign(src4, scoreUb + (group * 32 + block * 8 + 4) * 64);
-            LoadAlign(src5, scoreUb + (group * 32 + block * 8 + 5) * 64);
-            LoadAlign(src6, scoreUb + (group * 32 + block * 8 + 6) * 64);
-            LoadAlign(src7, scoreUb + (group * 32 + block * 8 + 7) * 64);
+            LoadAlign<float, LoadDist::DIST_DINTLV_B32>(src0, src1, scoreUb + (group * 32 + block * 8 + 0) * 64);
+            LoadAlign<float, LoadDist::DIST_DINTLV_B32>(src2, src3, scoreUb + (group * 32 + block * 8 + 2) * 64);
+            LoadAlign<float, LoadDist::DIST_DINTLV_B32>(src4, src5, scoreUb + (group * 32 + block * 8 + 4) * 64);
+            LoadAlign<float, LoadDist::DIST_DINTLV_B32>(src6, src7, scoreUb + (group * 32 + block * 8 + 6) * 64);
             if constexpr (!ScorePreScaled) {
                 Muls(src0, src0, scoreScale, preg_135);
                 Muls(src1, src1, scoreScale, preg_135);
@@ -175,33 +174,37 @@ __simd_vf__ inline void SoftmaxDnResidentEightVf(__ubuf__ uint8_t* packedPUb,
                 Muls(src6, src6, scoreScale, preg_135);
                 Muls(src7, src7, scoreScale, preg_135);
             }
-            AscendC::Reg::ExpSub(src0, src0, curr_group_max, preg_135);
-            AscendC::Reg::ExpSub(src1, src1, curr_group_max, preg_135);
-            AscendC::Reg::ExpSub(src2, src2, curr_group_max, preg_135);
-            AscendC::Reg::ExpSub(src3, src3, curr_group_max, preg_135);
-            AscendC::Reg::ExpSub(src4, src4, curr_group_max, preg_135);
-            AscendC::Reg::ExpSub(src5, src5, curr_group_max, preg_135);
-            AscendC::Reg::ExpSub(src6, src6, curr_group_max, preg_135);
-            AscendC::Reg::ExpSub(src7, src7, curr_group_max, preg_135);
+            AscendC::Reg::ExpSub(src0, src0, evenRowRef, preg_135);
+            AscendC::Reg::ExpSub(src1, src1, oddRowRef, preg_135);
+            AscendC::Reg::ExpSub(src2, src2, evenRowRef, preg_135);
+            AscendC::Reg::ExpSub(src3, src3, oddRowRef, preg_135);
+            AscendC::Reg::ExpSub(src4, src4, evenRowRef, preg_135);
+            AscendC::Reg::ExpSub(src5, src5, oddRowRef, preg_135);
+            AscendC::Reg::ExpSub(src6, src6, evenRowRef, preg_135);
+            AscendC::Reg::ExpSub(src7, src7, oddRowRef, preg_135);
             // 压缩4bit， 先转成 bf16
             Cast<bfloat16_t, float, MXFP4_CAST_ZERO>(src_bf16_0, src0, preg_135);
-            Cast<bfloat16_t, float, MXFP4_CAST_ZERO>(src_bf16_1, src1, preg_135);
-            DeInterleave(src_bf16_0, src_bf16_1, src_bf16_0, src_bf16_1);
+            Cast<bfloat16_t, float, MXFP4_CAST_ONE>(src_bf16_1, src1, preg_135);
+            Or(reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_0), reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_0),
+                reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_1), preg_all_16bit);
             Cast<float4_e2m1x2_t, bfloat16_t, MXFP4_CAST_ZERO>(quant_0, src_bf16_0, preg_all_16bit);
 
             Cast<bfloat16_t, float, MXFP4_CAST_ZERO>(src_bf16_2, src2, preg_135);
-            Cast<bfloat16_t, float, MXFP4_CAST_ZERO>(src_bf16_3, src3, preg_135);
-            DeInterleave(src_bf16_2, src_bf16_3, src_bf16_2, src_bf16_3);
+            Cast<bfloat16_t, float, MXFP4_CAST_ONE>(src_bf16_3, src3, preg_135);
+            Or(reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_2), reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_2),
+                reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_3), preg_all_16bit);
             Cast<float4_e2m1x2_t, bfloat16_t, MXFP4_CAST_ZERO>(quant_1, src_bf16_2, preg_all_16bit);
 
             Cast<bfloat16_t, float, MXFP4_CAST_ZERO>(src_bf16_0, src4, preg_135);
-            Cast<bfloat16_t, float, MXFP4_CAST_ZERO>(src_bf16_1, src5, preg_135);
-            DeInterleave(src_bf16_0, src_bf16_1, src_bf16_0, src_bf16_1);
+            Cast<bfloat16_t, float, MXFP4_CAST_ONE>(src_bf16_1, src5, preg_135);
+            Or(reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_0), reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_0),
+                reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_1), preg_all_16bit);
             Cast<float4_e2m1x2_t, bfloat16_t, MXFP4_CAST_ZERO>(quant_2, src_bf16_0, preg_all_16bit);
 
             Cast<bfloat16_t, float, MXFP4_CAST_ZERO>(src_bf16_2, src6, preg_135);
-            Cast<bfloat16_t, float, MXFP4_CAST_ZERO>(src_bf16_3, src7, preg_135);
-            DeInterleave(src_bf16_2, src_bf16_3, src_bf16_2, src_bf16_3);
+            Cast<bfloat16_t, float, MXFP4_CAST_ONE>(src_bf16_3, src7, preg_135);
+            Or(reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_2), reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_2),
+                reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_3), preg_all_16bit);
             Cast<float4_e2m1x2_t, bfloat16_t, MXFP4_CAST_ZERO>(quant_3, src_bf16_2, preg_all_16bit);
 
             __ubuf__ int8_t* blockP = reinterpret_cast<__ubuf__ int8_t*>(packedPUb + (group * 32 + block * 8) * 32);
@@ -392,6 +395,10 @@ __simd_vf__ inline void SoftmaxQuantizeDnChunkFp32Vf(
     for (uint16_t i = 0; i < GROUP_COUNT-1; ++i) { // 最后一组单独处理，不需要预取
         Duplicate(next_group_max, INVALID_GROUP_EXPONENT);
         // 每次处理 8 行，8*64 = 512个元素，512*0.5B = 256B，一个reg的大小
+        RegTensor<float> evenRef, oddRef;
+        MaskReg evenValid, oddValid;
+        DeInterleave(evenRef, oddRef, curr_group_max, curr_group_max);
+        MaskDeInterleave<float>(evenValid, oddValid, group_hasvalid, group_hasvalid);
         for(uint16_t j = 0; j < ROWS_PER_GROUP / 8; ++j) {
             // 加载下一个行max
             uint16_t next_offset = (i+1) * ROWS_PER_GROUP + j * 8;
@@ -414,57 +421,53 @@ __simd_vf__ inline void SoftmaxQuantizeDnChunkFp32Vf(
             Max(next_group_max, next_group_max, src_n4, preg_135);
 
             // 计算当前块：sub + exp
-            uint16_t curr_offset = i * ROWS_PER_GROUP + j * 8;
-            LoadAlign(src0, src_ub0 + curr_offset * VEC1_ROWS);
-            LoadAlign(src1, src_ub0 + (curr_offset + 1) * VEC1_ROWS);
-            LoadAlign(src2, src_ub0 + (curr_offset + 2) * VEC1_ROWS);
-            LoadAlign(src3, src_ub0 + (curr_offset + 3) * VEC1_ROWS);
-            LoadAlign(src4, src_ub0 + (curr_offset + 4) * VEC1_ROWS);
-            LoadAlign(src5, src_ub0 + (curr_offset + 5) * VEC1_ROWS);
-            LoadAlign(src6, src_ub0 + (curr_offset + 6) * VEC1_ROWS);
-            LoadAlign(src7, src_ub0 + (curr_offset + 7) * VEC1_ROWS);
+            __ubuf__ float* blockScore = src_ub0 + (i * ROWS_PER_GROUP + j * 8) * VEC1_ROWS;
+            LoadAlign<float, LoadDist::DIST_DINTLV_B32>(src0, src1, blockScore);
+            LoadAlign<float, LoadDist::DIST_DINTLV_B32>(src2, src3, blockScore + 2 * VEC1_ROWS);
+            LoadAlign<float, LoadDist::DIST_DINTLV_B32>(src4, src5, blockScore + 4 * VEC1_ROWS);
+            LoadAlign<float, LoadDist::DIST_DINTLV_B32>(src6, src7, blockScore + 6 * VEC1_ROWS);
 
-            // 乘以scale
             if constexpr (!ScorePreScaled) {
-                Muls(src0, src0, scoreScale, group_hasvalid);
-                Muls(src1, src1, scoreScale, group_hasvalid);
-                Muls(src2, src2, scoreScale, group_hasvalid);
-                Muls(src3, src3, scoreScale, group_hasvalid);
-                Muls(src4, src4, scoreScale, group_hasvalid);
-                Muls(src5, src5, scoreScale, group_hasvalid);
-                Muls(src6, src6, scoreScale, group_hasvalid);
-                Muls(src7, src7, scoreScale, group_hasvalid);
+                Muls(src0, src0, scoreScale, evenValid);
+                Muls(src1, src1, scoreScale, oddValid);
+                Muls(src2, src2, scoreScale, evenValid);
+                Muls(src3, src3, scoreScale, oddValid);
+                Muls(src4, src4, scoreScale, evenValid);
+                Muls(src5, src5, scoreScale, oddValid);
+                Muls(src6, src6, scoreScale, evenValid);
+                Muls(src7, src7, scoreScale, oddValid);
             }
-
-            // exp(s-max)：使用减法与指数复合指令。
-            AscendC::Reg::ExpSub(src0, src0, curr_group_max, group_hasvalid);
-            AscendC::Reg::ExpSub(src1, src1, curr_group_max, group_hasvalid);
-            AscendC::Reg::ExpSub(src2, src2, curr_group_max, group_hasvalid);
-            AscendC::Reg::ExpSub(src3, src3, curr_group_max, group_hasvalid);
-            AscendC::Reg::ExpSub(src4, src4, curr_group_max, group_hasvalid);
-            AscendC::Reg::ExpSub(src5, src5, curr_group_max, group_hasvalid);
-            AscendC::Reg::ExpSub(src6, src6, curr_group_max, group_hasvalid);
-            AscendC::Reg::ExpSub(src7, src7, curr_group_max, group_hasvalid);
-
+            AscendC::Reg::ExpSub(src0, src0, evenRef, evenValid);
+            AscendC::Reg::ExpSub(src1, src1, oddRef, oddValid);
+            AscendC::Reg::ExpSub(src2, src2, evenRef, evenValid);
+            AscendC::Reg::ExpSub(src3, src3, oddRef, oddValid);
+            AscendC::Reg::ExpSub(src4, src4, evenRef, evenValid);
+            AscendC::Reg::ExpSub(src5, src5, oddRef, oddValid);
+            AscendC::Reg::ExpSub(src6, src6, evenRef, evenValid);
+            AscendC::Reg::ExpSub(src7, src7, oddRef, oddValid);
             // 压缩4bit， 先转成 bf16
             Cast<bfloat16_t, float, MXFP4_CAST_ZERO>(src_bf16_0, src0, preg_135);
-            Cast<bfloat16_t, float, MXFP4_CAST_ZERO>(src_bf16_1, src1, preg_135);
-            DeInterleave(src_bf16_0, src_bf16_1, src_bf16_0, src_bf16_1);
+            Cast<bfloat16_t, float, MXFP4_CAST_ONE>(src_bf16_1, src1, preg_135);
+            Or(reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_0), reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_0),
+                reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_1), preg_all_16bit);
             Cast<float4_e2m1x2_t, bfloat16_t, MXFP4_CAST_ZERO>(quant_0, src_bf16_0, preg_all_16bit);
 
             Cast<bfloat16_t, float, MXFP4_CAST_ZERO>(src_bf16_2, src2, preg_135);
-            Cast<bfloat16_t, float, MXFP4_CAST_ZERO>(src_bf16_3, src3, preg_135);
-            DeInterleave(src_bf16_2, src_bf16_3, src_bf16_2, src_bf16_3);
+            Cast<bfloat16_t, float, MXFP4_CAST_ONE>(src_bf16_3, src3, preg_135);
+            Or(reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_2), reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_2),
+                reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_3), preg_all_16bit);
             Cast<float4_e2m1x2_t, bfloat16_t, MXFP4_CAST_ZERO>(quant_1, src_bf16_2, preg_all_16bit);
 
             Cast<bfloat16_t, float, MXFP4_CAST_ZERO>(src_bf16_0, src4, preg_135);
-            Cast<bfloat16_t, float, MXFP4_CAST_ZERO>(src_bf16_1, src5, preg_135);
-            DeInterleave(src_bf16_0, src_bf16_1, src_bf16_0, src_bf16_1);
+            Cast<bfloat16_t, float, MXFP4_CAST_ONE>(src_bf16_1, src5, preg_135);
+            Or(reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_0), reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_0),
+                reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_1), preg_all_16bit);
             Cast<float4_e2m1x2_t, bfloat16_t, MXFP4_CAST_ZERO>(quant_2, src_bf16_0, preg_all_16bit);
 
             Cast<bfloat16_t, float, MXFP4_CAST_ZERO>(src_bf16_2, src6, preg_135);
-            Cast<bfloat16_t, float, MXFP4_CAST_ZERO>(src_bf16_3, src7, preg_135);
-            DeInterleave(src_bf16_2, src_bf16_3, src_bf16_2, src_bf16_3);
+            Cast<bfloat16_t, float, MXFP4_CAST_ONE>(src_bf16_3, src7, preg_135);
+            Or(reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_2), reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_2),
+                reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_3), preg_all_16bit);
             Cast<float4_e2m1x2_t, bfloat16_t, MXFP4_CAST_ZERO>(quant_3, src_bf16_2, preg_all_16bit);
 
             // Each FP4 cast writes one packed byte per 32-bit lane. Two fixed
@@ -514,59 +517,58 @@ __simd_vf__ inline void SoftmaxQuantizeDnChunkFp32Vf(
     {
         // 计算当前块：sub + exp
         uint16_t i = GROUP_COUNT-1;
+        RegTensor<float> evenRef, oddRef;
+        MaskReg evenValid, oddValid;
+        DeInterleave(evenRef, oddRef, curr_group_max, curr_group_max);
+        MaskDeInterleave<float>(evenValid, oddValid, group_hasvalid, group_hasvalid);
         for(uint16_t j = 0; j < ROWS_PER_GROUP / 8; ++j) {
-            uint16_t curr_offset = i * ROWS_PER_GROUP + j * 8;
-            LoadAlign(src0, src_ub0 + curr_offset * VEC1_ROWS);
-            LoadAlign(src1, src_ub0 + (curr_offset + 1) * VEC1_ROWS);
-            LoadAlign(src2, src_ub0 + (curr_offset + 2) * VEC1_ROWS);
-            LoadAlign(src3, src_ub0 + (curr_offset + 3) * VEC1_ROWS);
-            LoadAlign(src4, src_ub0 + (curr_offset + 4) * VEC1_ROWS);
-            LoadAlign(src5, src_ub0 + (curr_offset + 5) * VEC1_ROWS);
-            LoadAlign(src6, src_ub0 + (curr_offset + 6) * VEC1_ROWS);
-            LoadAlign(src7, src_ub0 + (curr_offset + 7) * VEC1_ROWS);
+            __ubuf__ float* blockScore = src_ub0 + (i * ROWS_PER_GROUP + j * 8) * VEC1_ROWS;
+            LoadAlign<float, LoadDist::DIST_DINTLV_B32>(src0, src1, blockScore);
+            LoadAlign<float, LoadDist::DIST_DINTLV_B32>(src2, src3, blockScore + 2 * VEC1_ROWS);
+            LoadAlign<float, LoadDist::DIST_DINTLV_B32>(src4, src5, blockScore + 4 * VEC1_ROWS);
+            LoadAlign<float, LoadDist::DIST_DINTLV_B32>(src6, src7, blockScore + 6 * VEC1_ROWS);
 
-             // 乘以scale
             if constexpr (!ScorePreScaled) {
-                Muls(src0, src0, scoreScale, group_hasvalid);
-                Muls(src1, src1, scoreScale, group_hasvalid);
-                Muls(src2, src2, scoreScale, group_hasvalid);
-                Muls(src3, src3, scoreScale, group_hasvalid);
-                Muls(src4, src4, scoreScale, group_hasvalid);
-                Muls(src5, src5, scoreScale, group_hasvalid);
-                Muls(src6, src6, scoreScale, group_hasvalid);
-                Muls(src7, src7, scoreScale, group_hasvalid);
+                Muls(src0, src0, scoreScale, evenValid);
+                Muls(src1, src1, scoreScale, oddValid);
+                Muls(src2, src2, scoreScale, evenValid);
+                Muls(src3, src3, scoreScale, oddValid);
+                Muls(src4, src4, scoreScale, evenValid);
+                Muls(src5, src5, scoreScale, oddValid);
+                Muls(src6, src6, scoreScale, evenValid);
+                Muls(src7, src7, scoreScale, oddValid);
             }
-
-            // exp(s-max)：使用减法与指数复合指令。
-            AscendC::Reg::ExpSub(src0, src0, curr_group_max, group_hasvalid);
-            AscendC::Reg::ExpSub(src1, src1, curr_group_max, group_hasvalid);
-            AscendC::Reg::ExpSub(src2, src2, curr_group_max, group_hasvalid);
-            AscendC::Reg::ExpSub(src3, src3, curr_group_max, group_hasvalid);
-            AscendC::Reg::ExpSub(src4, src4, curr_group_max, group_hasvalid);
-            AscendC::Reg::ExpSub(src5, src5, curr_group_max, group_hasvalid);
-            AscendC::Reg::ExpSub(src6, src6, curr_group_max, group_hasvalid);
-            AscendC::Reg::ExpSub(src7, src7, curr_group_max, group_hasvalid);
-
-
+            AscendC::Reg::ExpSub(src0, src0, evenRef, evenValid);
+            AscendC::Reg::ExpSub(src1, src1, oddRef, oddValid);
+            AscendC::Reg::ExpSub(src2, src2, evenRef, evenValid);
+            AscendC::Reg::ExpSub(src3, src3, oddRef, oddValid);
+            AscendC::Reg::ExpSub(src4, src4, evenRef, evenValid);
+            AscendC::Reg::ExpSub(src5, src5, oddRef, oddValid);
+            AscendC::Reg::ExpSub(src6, src6, evenRef, evenValid);
+            AscendC::Reg::ExpSub(src7, src7, oddRef, oddValid);
             // 压缩4bit， 先转成 bf16
             Cast<bfloat16_t, float, MXFP4_CAST_ZERO>(src_bf16_0, src0, preg_135);
-            Cast<bfloat16_t, float, MXFP4_CAST_ZERO>(src_bf16_1, src1, preg_135);
-            DeInterleave(src_bf16_0, src_bf16_1, src_bf16_0, src_bf16_1);
+            Cast<bfloat16_t, float, MXFP4_CAST_ONE>(src_bf16_1, src1, preg_135);
+            Or(reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_0), reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_0),
+                reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_1), preg_all_16bit);
             Cast<float4_e2m1x2_t, bfloat16_t, MXFP4_CAST_ZERO>(quant_0, src_bf16_0, preg_all_16bit);
 
             Cast<bfloat16_t, float, MXFP4_CAST_ZERO>(src_bf16_2, src2, preg_135);
-            Cast<bfloat16_t, float, MXFP4_CAST_ZERO>(src_bf16_3, src3, preg_135);
-            DeInterleave(src_bf16_2, src_bf16_3, src_bf16_2, src_bf16_3);
+            Cast<bfloat16_t, float, MXFP4_CAST_ONE>(src_bf16_3, src3, preg_135);
+            Or(reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_2), reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_2),
+                reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_3), preg_all_16bit);
             Cast<float4_e2m1x2_t, bfloat16_t, MXFP4_CAST_ZERO>(quant_1, src_bf16_2, preg_all_16bit);
 
             Cast<bfloat16_t, float, MXFP4_CAST_ZERO>(src_bf16_0, src4, preg_135);
-            Cast<bfloat16_t, float, MXFP4_CAST_ZERO>(src_bf16_1, src5, preg_135);
-            DeInterleave(src_bf16_0, src_bf16_1, src_bf16_0, src_bf16_1);
+            Cast<bfloat16_t, float, MXFP4_CAST_ONE>(src_bf16_1, src5, preg_135);
+            Or(reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_0), reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_0),
+                reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_1), preg_all_16bit);
             Cast<float4_e2m1x2_t, bfloat16_t, MXFP4_CAST_ZERO>(quant_2, src_bf16_0, preg_all_16bit);
 
             Cast<bfloat16_t, float, MXFP4_CAST_ZERO>(src_bf16_2, src6, preg_135);
-            Cast<bfloat16_t, float, MXFP4_CAST_ZERO>(src_bf16_3, src7, preg_135);
-            DeInterleave(src_bf16_2, src_bf16_3, src_bf16_2, src_bf16_3);
+            Cast<bfloat16_t, float, MXFP4_CAST_ONE>(src_bf16_3, src7, preg_135);
+            Or(reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_2), reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_2),
+                reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_3), preg_all_16bit);
             Cast<float4_e2m1x2_t, bfloat16_t, MXFP4_CAST_ZERO>(quant_3, src_bf16_2, preg_all_16bit);
 
             // Each FP4 cast writes one packed byte per 32-bit lane. Two fixed
