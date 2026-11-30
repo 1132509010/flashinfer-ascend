@@ -965,7 +965,7 @@ __aicore__ inline void SoftmaxDnChunkFp32(const LocalTensor<uint8_t>& packedProb
         params.s2Offset * (VEC1_ROWS / 2);
     __ubuf__ float* chunkExponent = (__ubuf__ float*)taskGroupExponent.GetPhyAddr() +
         params.s2Offset / QUANT_GROUP_SIZE * VEC1_ROWS;
-    if constexpr (!HasMask && TaskN == 256) {
+    if constexpr (!HasMask) {
         if (params.validN == ChunkN) {
             SoftmaxDnResidentEightVf<ChunkN, QUANT_SCHEMA, ScorePreScaled>(
                 chunkProbability, chunkExponent, (__ubuf__ float*)runningGroupMaximum.GetPhyAddr(),
