@@ -666,7 +666,9 @@ __simd_vf__ inline void SoftmaxQuantizeNdChunkFp32Vf(
     for (uint16_t block = 0; block < ChunkN / 64; ++block) {
         const uint32_t firstToken = block * 64;
         const uint32_t firstGroup = chunkKvOffset / QUANT_GROUP_SIZE + block * 2;
-        __ubuf__ uint8_t* packedBlock = packedPUb + (chunkKvOffset / 64 + block) * VEC1_ROWS * 32;
+        __ubuf__ float* scorePtr = scoreUb + firstToken;
+        __ubuf__ int8_t* packedPtr = reinterpret_cast<__ubuf__ int8_t*>(
+            packedPUb + (chunkKvOffset / 64 + block) * VEC1_ROWS * 32);
         Adds(chunkIndices, keyIndices, static_cast<int32_t>(firstToken), all);
         Compares<int32_t, CMPMODE::LT>(validKv, chunkIndices, static_cast<int32_t>(validKvTokens), all);
         if constexpr (HasMask) {
@@ -675,10 +677,10 @@ __simd_vf__ inline void SoftmaxQuantizeNdChunkFp32Vf(
             Adds(causalRows, causalRows, causalFirstRow, all);
         }
         for (uint16_t row = 0; row < alignedRows; row += 4) {
-            LoadAlign(score0, scoreUb + (row + 0) * ChunkN + firstToken);
-            LoadAlign(score1, scoreUb + (row + 1) * ChunkN + firstToken);
-            LoadAlign(score2, scoreUb + (row + 2) * ChunkN + firstToken);
-            LoadAlign(score3, scoreUb + (row + 3) * ChunkN + firstToken);
+            LoadAlign<float, PostLiteral::POST_MODE_UPDATE>(score0, scorePtr, ChunkN);
+            LoadAlign<float, PostLiteral::POST_MODE_UPDATE>(score1, scorePtr, ChunkN);
+            LoadAlign<float, PostLiteral::POST_MODE_UPDATE>(score2, scorePtr, ChunkN);
+            LoadAlign<float, PostLiteral::POST_MODE_UPDATE>(score3, scorePtr, ChunkN);
             if constexpr (HasMask) {
                 Duplicate(queryIndex0, static_cast<int32_t>(row + 0));
                 Duplicate(queryIndex1, static_cast<int32_t>(row + 1));
@@ -813,24 +815,20 @@ __simd_vf__ inline void SoftmaxQuantizeNdChunkFp32Vf(
             Cast<float4_e2m1x2_t, bfloat16_t, MXFP4_CAST_ZERO>(fp2, compactBf2, allHalf);
             Cast<float4_e2m1x2_t, bfloat16_t, MXFP4_CAST_ZERO>(fp3, compactBf3, allHalf);
             // PACK4 extracts one byte per FP4 32-bit lane; the low 32 lanes write exactly 32B.
-            StoreAlign<int8_t, StoreDist::DIST_PACK4_B32>(
-                reinterpret_cast<__ubuf__ int8_t*>(packedBlock + (row + 0) * 32),
-                reinterpret_cast<RegTensor<int8_t>&>(fp0), firstHalf);
+            StoreAlign<int8_t, PostLiteral::POST_MODE_UPDATE, StoreDist::DIST_PACK4_B32>(packedPtr,
+                reinterpret_cast<RegTensor<int8_t>&>(fp0), 32, firstHalf);
             // PACK4 extracts one byte per FP4 32-bit lane; the low 32 lanes write exactly 32B.
-            StoreAlign<int8_t, StoreDist::DIST_PACK4_B32>(
-                reinterpret_cast<__ubuf__ int8_t*>(packedBlock + (row + 1) * 32),
-                reinterpret_cast<RegTensor<int8_t>&>(fp1), firstHalf);
+            StoreAlign<int8_t, PostLiteral::POST_MODE_UPDATE, StoreDist::DIST_PACK4_B32>(packedPtr,
+                reinterpret_cast<RegTensor<int8_t>&>(fp1), 32, firstHalf);
             // PACK4 extracts one byte per FP4 32-bit lane; the low 32 lanes write exactly 32B.
-            StoreAlign<int8_t, StoreDist::DIST_PACK4_B32>(
-                reinterpret_cast<__ubuf__ int8_t*>(packedBlock + (row + 2) * 32),
-                reinterpret_cast<RegTensor<int8_t>&>(fp2), firstHalf);
+            StoreAlign<int8_t, PostLiteral::POST_MODE_UPDATE, StoreDist::DIST_PACK4_B32>(packedPtr,
+                reinterpret_cast<RegTensor<int8_t>&>(fp2), 32, firstHalf);
             // PACK4 extracts one byte per FP4 32-bit lane; the low 32 lanes write exactly 32B.
-            StoreAlign<int8_t, StoreDist::DIST_PACK4_B32>(
-                reinterpret_cast<__ubuf__ int8_t*>(packedBlock + (row + 3) * 32),
-                reinterpret_cast<RegTensor<int8_t>&>(fp3), firstHalf);
+            StoreAlign<int8_t, PostLiteral::POST_MODE_UPDATE, StoreDist::DIST_PACK4_B32>(packedPtr,
+                reinterpret_cast<RegTensor<int8_t>&>(fp3), 32, firstHalf);
         }
         for (uint16_t row = alignedRows; row < validQueryRows; ++row) {
-            LoadAlign(score0, scoreUb + (row + 0) * ChunkN + firstToken);
+            LoadAlign<float, PostLiteral::POST_MODE_UPDATE>(score0, scorePtr, ChunkN);
             if constexpr (HasMask) {
                 Duplicate(queryIndex0, static_cast<int32_t>(row + 0));
                 Cast<float, int32_t, MXFP4_CAST_ZERO>(first0, queryIndex0, all);
@@ -875,9 +873,8 @@ __simd_vf__ inline void SoftmaxQuantizeNdChunkFp32Vf(
             DeInterleave(compactBf0, bf0, bf0, bf0);
             Cast<float4_e2m1x2_t, bfloat16_t, MXFP4_CAST_ZERO>(fp0, compactBf0, allHalf);
             // PACK4 extracts one byte per FP4 32-bit lane; the low 32 lanes write exactly 32B.
-            StoreAlign<int8_t, StoreDist::DIST_PACK4_B32>(
-                reinterpret_cast<__ubuf__ int8_t*>(packedBlock + (row + 0) * 32),
-                reinterpret_cast<RegTensor<int8_t>&>(fp0), firstHalf);
+            StoreAlign<int8_t, PostLiteral::POST_MODE_UPDATE, StoreDist::DIST_PACK4_B32>(packedPtr,
+                reinterpret_cast<RegTensor<int8_t>&>(fp0), 32, firstHalf);
         }
         LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
     }
