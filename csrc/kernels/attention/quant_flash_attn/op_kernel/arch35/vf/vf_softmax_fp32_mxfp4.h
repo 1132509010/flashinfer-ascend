@@ -67,17 +67,18 @@ __simd_vf__ inline void SoftmaxDnResidentEightVf(__ubuf__ uint8_t* packedPUb,
     RegTensor<bfloat16_t> src_bf16_0, src_bf16_1, src_bf16_2, src_bf16_3;
     RegTensor<float4_e2m1x2_t> quant_0, quant_1, quant_2, quant_3;
     LoadAlign(global_group_max, globalMaxUb);
+    __ubuf__ float* maxPtr = scoreUb;
     for (uint16_t group = 0; group < ChunkN / 32; ++group) {
         Duplicate(curr_group_max, INVALID_GROUP_EXPONENT);
         for (uint16_t block = 0; block < 4; ++block) {
-            LoadAlign(src0, scoreUb + (group * 32 + block * 8 + 0) * 64);
-            LoadAlign(src1, scoreUb + (group * 32 + block * 8 + 1) * 64);
-            LoadAlign(src2, scoreUb + (group * 32 + block * 8 + 2) * 64);
-            LoadAlign(src3, scoreUb + (group * 32 + block * 8 + 3) * 64);
-            LoadAlign(src4, scoreUb + (group * 32 + block * 8 + 4) * 64);
-            LoadAlign(src5, scoreUb + (group * 32 + block * 8 + 5) * 64);
-            LoadAlign(src6, scoreUb + (group * 32 + block * 8 + 6) * 64);
-            LoadAlign(src7, scoreUb + (group * 32 + block * 8 + 7) * 64);
+            LoadAlign<float, PostLiteral::POST_MODE_UPDATE>(src0, maxPtr, VEC1_ROWS);
+            LoadAlign<float, PostLiteral::POST_MODE_UPDATE>(src1, maxPtr, VEC1_ROWS);
+            LoadAlign<float, PostLiteral::POST_MODE_UPDATE>(src2, maxPtr, VEC1_ROWS);
+            LoadAlign<float, PostLiteral::POST_MODE_UPDATE>(src3, maxPtr, VEC1_ROWS);
+            LoadAlign<float, PostLiteral::POST_MODE_UPDATE>(src4, maxPtr, VEC1_ROWS);
+            LoadAlign<float, PostLiteral::POST_MODE_UPDATE>(src5, maxPtr, VEC1_ROWS);
+            LoadAlign<float, PostLiteral::POST_MODE_UPDATE>(src6, maxPtr, VEC1_ROWS);
+            LoadAlign<float, PostLiteral::POST_MODE_UPDATE>(src7, maxPtr, VEC1_ROWS);
             Max(maximum0, src0, src1, preg_135);
             Max(maximum1, src2, src3, preg_135);
             Max(maximum2, src4, src5, preg_135);
@@ -148,22 +149,28 @@ __simd_vf__ inline void SoftmaxDnResidentEightVf(__ubuf__ uint8_t* packedPUb,
             Cast<float4_e2m1x2_t, bfloat16_t, MXFP4_CAST_ZERO>(quant_3, src_bf16_2, preg_all_16bit);
 
             __ubuf__ int8_t* blockP = reinterpret_cast<__ubuf__ int8_t*>(packedPUb + (group * 32 + 24) * 32);
-            StoreAlign<int8_t, StoreDist::DIST_PACK4_B32>(blockP,
-                reinterpret_cast<RegTensor<int8_t>&>(quant_0), preg_135);
-            StoreAlign<int8_t, StoreDist::DIST_PACK4_B32>(blockP + 64,
-                reinterpret_cast<RegTensor<int8_t>&>(quant_1), preg_135);
-            StoreAlign<int8_t, StoreDist::DIST_PACK4_B32>(blockP + 128,
-                reinterpret_cast<RegTensor<int8_t>&>(quant_2), preg_135);
-            StoreAlign<int8_t, StoreDist::DIST_PACK4_B32>(blockP + 192,
-                reinterpret_cast<RegTensor<int8_t>&>(quant_3), preg_135);
+            StoreAlign<int8_t, PostLiteral::POST_MODE_UPDATE, StoreDist::DIST_PACK4_B32>(blockP,
+                reinterpret_cast<RegTensor<int8_t>&>(quant_0), 64, preg_135);
+            StoreAlign<int8_t, PostLiteral::POST_MODE_UPDATE, StoreDist::DIST_PACK4_B32>(blockP,
+                reinterpret_cast<RegTensor<int8_t>&>(quant_1), 64, preg_135);
+            StoreAlign<int8_t, PostLiteral::POST_MODE_UPDATE, StoreDist::DIST_PACK4_B32>(blockP,
+                reinterpret_cast<RegTensor<int8_t>&>(quant_2), 64, preg_135);
+            StoreAlign<int8_t, PostLiteral::POST_MODE_UPDATE, StoreDist::DIST_PACK4_B32>(blockP,
+                reinterpret_cast<RegTensor<int8_t>&>(quant_3), 64, preg_135);
         // Match the even/odd Q rows of both columns returned by each dual load.
         RegTensor<float> evenRowRef, oddRowRef;
         DeInterleave(evenRowRef, oddRowRef, curr_group_max, curr_group_max);
+        __ubuf__ int8_t* frontP = reinterpret_cast<__ubuf__ int8_t*>(packedPUb + group * 32 * 32);
+        __ubuf__ float* pairPtr = scoreUb + group * 32 * VEC1_ROWS;
         for (uint16_t block = 0; block < 3; ++block) {
-            LoadAlign<float, LoadDist::DIST_DINTLV_B32>(src0, src1, scoreUb + (group * 32 + block * 8 + 0) * 64);
-            LoadAlign<float, LoadDist::DIST_DINTLV_B32>(src2, src3, scoreUb + (group * 32 + block * 8 + 2) * 64);
-            LoadAlign<float, LoadDist::DIST_DINTLV_B32>(src4, src5, scoreUb + (group * 32 + block * 8 + 4) * 64);
-            LoadAlign<float, LoadDist::DIST_DINTLV_B32>(src6, src7, scoreUb + (group * 32 + block * 8 + 6) * 64);
+            LoadAlign<float, PostLiteral::POST_MODE_UPDATE, LoadDist::DIST_DINTLV_B32>(
+                src0, src1, pairPtr, 2 * VEC1_ROWS);
+            LoadAlign<float, PostLiteral::POST_MODE_UPDATE, LoadDist::DIST_DINTLV_B32>(
+                src2, src3, pairPtr, 2 * VEC1_ROWS);
+            LoadAlign<float, PostLiteral::POST_MODE_UPDATE, LoadDist::DIST_DINTLV_B32>(
+                src4, src5, pairPtr, 2 * VEC1_ROWS);
+            LoadAlign<float, PostLiteral::POST_MODE_UPDATE, LoadDist::DIST_DINTLV_B32>(
+                src6, src7, pairPtr, 2 * VEC1_ROWS);
             if constexpr (!ScorePreScaled) {
                 Muls(src0, src0, scoreScale, preg_135);
                 Muls(src1, src1, scoreScale, preg_135);
@@ -207,15 +214,14 @@ __simd_vf__ inline void SoftmaxDnResidentEightVf(__ubuf__ uint8_t* packedPUb,
                 reinterpret_cast<RegTensor<uint16_t>&>(src_bf16_3), preg_all_16bit);
             Cast<float4_e2m1x2_t, bfloat16_t, MXFP4_CAST_ZERO>(quant_3, src_bf16_2, preg_all_16bit);
 
-            __ubuf__ int8_t* blockP = reinterpret_cast<__ubuf__ int8_t*>(packedPUb + (group * 32 + block * 8) * 32);
-            StoreAlign<int8_t, StoreDist::DIST_PACK4_B32>(blockP,
-                reinterpret_cast<RegTensor<int8_t>&>(quant_0), preg_135);
-            StoreAlign<int8_t, StoreDist::DIST_PACK4_B32>(blockP + 64,
-                reinterpret_cast<RegTensor<int8_t>&>(quant_1), preg_135);
-            StoreAlign<int8_t, StoreDist::DIST_PACK4_B32>(blockP + 128,
-                reinterpret_cast<RegTensor<int8_t>&>(quant_2), preg_135);
-            StoreAlign<int8_t, StoreDist::DIST_PACK4_B32>(blockP + 192,
-                reinterpret_cast<RegTensor<int8_t>&>(quant_3), preg_135);
+            StoreAlign<int8_t, PostLiteral::POST_MODE_UPDATE, StoreDist::DIST_PACK4_B32>(frontP,
+                reinterpret_cast<RegTensor<int8_t>&>(quant_0), 64, preg_135);
+            StoreAlign<int8_t, PostLiteral::POST_MODE_UPDATE, StoreDist::DIST_PACK4_B32>(frontP,
+                reinterpret_cast<RegTensor<int8_t>&>(quant_1), 64, preg_135);
+            StoreAlign<int8_t, PostLiteral::POST_MODE_UPDATE, StoreDist::DIST_PACK4_B32>(frontP,
+                reinterpret_cast<RegTensor<int8_t>&>(quant_2), 64, preg_135);
+            StoreAlign<int8_t, PostLiteral::POST_MODE_UPDATE, StoreDist::DIST_PACK4_B32>(frontP,
+                reinterpret_cast<RegTensor<int8_t>&>(quant_3), 64, preg_135);
         }
     }
     StoreAlign(globalMaxUb, global_group_max, preg_135);
@@ -392,6 +398,7 @@ __simd_vf__ inline void SoftmaxQuantizeDnChunkFp32Vf(
         Muls(curr_group_max, curr_group_max, MXFP4_LN2, preg_135);
     }
 
+    __ubuf__ float* nextMaxPtr = src_ub0 + ROWS_PER_GROUP * VEC1_ROWS;
     for (uint16_t i = 0; i < GROUP_COUNT-1; ++i) { // 最后一组单独处理，不需要预取
         Duplicate(next_group_max, INVALID_GROUP_EXPONENT);
         // 每次处理 8 行，8*64 = 512个元素，512*0.5B = 256B，一个reg的大小
@@ -401,15 +408,14 @@ __simd_vf__ inline void SoftmaxQuantizeDnChunkFp32Vf(
         MaskDeInterleave<float>(evenValid, oddValid, group_hasvalid, group_hasvalid);
         for(uint16_t j = 0; j < ROWS_PER_GROUP / 8; ++j) {
             // 加载下一个行max
-            uint16_t next_offset = (i+1) * ROWS_PER_GROUP + j * 8;
-            LoadAlign(src_n0, src_ub0 + next_offset * VEC1_ROWS);
-            LoadAlign(src_n1, src_ub0 + (next_offset + 1) * VEC1_ROWS);
-            LoadAlign(src_n2, src_ub0 + (next_offset + 2) * VEC1_ROWS);
-            LoadAlign(src_n3, src_ub0 + (next_offset + 3) * VEC1_ROWS);
-            LoadAlign(src_n4, src_ub0 + (next_offset + 4) * VEC1_ROWS);
-            LoadAlign(src_n5, src_ub0 + (next_offset + 5) * VEC1_ROWS);
-            LoadAlign(src_n6, src_ub0 + (next_offset + 6) * VEC1_ROWS);
-            LoadAlign(src_n7, src_ub0 + (next_offset + 7) * VEC1_ROWS);
+            LoadAlign<float, PostLiteral::POST_MODE_UPDATE>(src_n0, nextMaxPtr, VEC1_ROWS);
+            LoadAlign<float, PostLiteral::POST_MODE_UPDATE>(src_n1, nextMaxPtr, VEC1_ROWS);
+            LoadAlign<float, PostLiteral::POST_MODE_UPDATE>(src_n2, nextMaxPtr, VEC1_ROWS);
+            LoadAlign<float, PostLiteral::POST_MODE_UPDATE>(src_n3, nextMaxPtr, VEC1_ROWS);
+            LoadAlign<float, PostLiteral::POST_MODE_UPDATE>(src_n4, nextMaxPtr, VEC1_ROWS);
+            LoadAlign<float, PostLiteral::POST_MODE_UPDATE>(src_n5, nextMaxPtr, VEC1_ROWS);
+            LoadAlign<float, PostLiteral::POST_MODE_UPDATE>(src_n6, nextMaxPtr, VEC1_ROWS);
+            LoadAlign<float, PostLiteral::POST_MODE_UPDATE>(src_n7, nextMaxPtr, VEC1_ROWS);
 
             Max(src_n0, src_n0, src_n1, preg_135);
             Max(src_n2, src_n2, src_n3, preg_135);
