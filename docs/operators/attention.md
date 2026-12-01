@@ -172,7 +172,9 @@ output, lse = flashinfer.quant_flash_attn(
 
 先用一次普通调用完成 Torch 算子注册，再用 `torch.compile(fullgraph=True)` 将 metadata 和主 QFA 放在同一张 PyTorch 图中。Ascend950 上已验证 Inductor。
 
-使用 ACLGraph 时，在 capture 外生成 `metadata`。调用方负责让输入、`metadata` 和输出张量在 capture 与 replay 期间保持有效，固定其地址、形状、数据类型和布局。`quant_schema` 在 capture 时选定，replay 使用同一值。已验证的调用方式是在 capture 时传入预分配的 `out`，并在后续 replay 中复用这些输出缓冲区。 [ACLGraph 调用条件](../npu_graph_extensions.md)
+Ascend950 上可以在同一张 ACLGraph 中先调用 `quant_flash_attn_metadata`，再把返回的调度表传给 `quant_flash_attn`。metadata 支持直接使用返回值，也支持传入预分配的 `out`。每次 replay 前可在原 `seqused_kv` 张量上原位更新有效 KV 长度，长度须在已分配的页表和缓存容量内。回放时 AICPU 重新生成调度表，随后 QFA 消费本次结果。调度固定时，也可以在图外生成 metadata 并复用。
+
+调用方负责维持图所引用张量的生命周期、地址、形状、数据类型和布局，并固定 batch 大小与捕获时的标量参数（含 `quant_schema`）。QFA 使用预分配的 `out`。 [ACLGraph 调用条件](../npu_graph_extensions.md)
 
 ## 支持与缺口
 

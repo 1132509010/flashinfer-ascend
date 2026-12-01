@@ -5,6 +5,8 @@ from flashinfer.jit.aclnn_contract import AttributeParameter
 from flashinfer.jit.recipe import ShapeConstraint, TensorParameter
 from flashinfer.operators.attention.quant_flash_attn_metadata.operator import OPERATOR
 from flashinfer.operators.author_api import Support
+from flashinfer.runtime import GraphCapability
+from flashinfer.runtime.schema import GraphReplaySpec
 
 KERNEL_ID = "ascendc/attention/quant_flash_attn_metadata/native/Ascend950"
 SHARED_HEADER_DIR = "csrc/kernels/attention/common/op_kernel"
@@ -53,4 +55,13 @@ IMPLEMENTATION = AscendCImplementation(
         shared_headers=(f"{SHARED_HEADER_DIR}/aicpu_common.h",),
     ),
     workspace_bound=256 * 1024 * 1024,
+    graph_capability=GraphCapability.CAPTURE_SAFE,
+    graph_replay=GraphReplaySpec(
+        validated_kernel_id=KERNEL_ID,
+        validation_tests=(
+            "tests/operators/test_quant_flash_attn_metadata.py::test_metadata_replay_with_updated_lengths",
+        ),
+        validated_environment="Ascend950DT_9572, CANN 9.2.1, torch_npu 2.10.0.post7",
+        strategy="none",
+    ),
 )

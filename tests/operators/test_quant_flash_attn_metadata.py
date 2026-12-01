@@ -5,6 +5,7 @@ import pytest
 import flashinfer
 from flashinfer.aclnn._ops import ensure_registered
 from flashinfer.operators.attention.quant_flash_attn.cases import TOLERANCES, sample
+from flashinfer.operators.attention.quant_flash_attn_metadata.cases import comparison_mask, sample as metadata_sample
 
 
 def test_metadata_fake_uses_fixed_capacity_and_accepts_out():
@@ -78,3 +79,35 @@ def test_split_packages_exchange_flash_decode_metadata(npu_runtime, aot_runtime)
     torch.testing.assert_close(compiled_metadata[0, :schedule_size], metadata[0, :schedule_size], rtol=0, atol=0)
     torch.testing.assert_close(compiled_out, out, rtol=0, atol=0)
     torch.testing.assert_close(compiled_lse, lse, rtol=0, atol=0.001)
+
+
+@pytest.mark.real_compile
+@pytest.mark.requires_soc("Ascend950")
+@pytest.mark.parametrize("dim,layout", ((128, "PA_BBND"), (256, "PA_BNBD"), (256, "PA_NZ")))
+@pytest.mark.parametrize("preallocate", (True, False), ids=("out", "functional"))
+def test_metadata_replay_with_updated_lengths(device_runtime, aot_runtime, dim, layout, preallocate):
+    torch, torch_npu = device_runtime
+    config = dict(dim=dim, heads=32, kv_heads=2, q_lengths=(3,), kv_layout=layout,
+                  used_q=(3,) if layout == "PA_BNBD" else None)
+    args, options, long_schedule = metadata_sample(torch, torch_npu, kv_lengths=(4096,), **config)
+    _, _, short_schedule = metadata_sample(torch, torch_npu, kv_lengths=(128,), **config)
+    assert not torch.equal(short_schedule, long_schedule)
+
+    schedule = flashinfer.quant_flash_attn_metadata(*args, **options, backend="ascendc")
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    try:
+        with torch.npu.graph(graph):
+            captured = flashinfer.quant_flash_attn_metadata(
+                *args, **options, backend="ascendc", out=schedule if preallocate else None,
+            )
+        if preallocate:
+            assert captured is schedule
+        for length, expected in ((128, short_schedule), (4096, long_schedule), (128, short_schedule)):
+            options["seqused_kv"].fill_(length)
+            captured.fill_(-1)
+            graph.replay()
+            mask = comparison_mask(0, expected)
+            assert torch.equal(captured.cpu()[mask], expected[mask])
+    finally:
+        graph.reset()
