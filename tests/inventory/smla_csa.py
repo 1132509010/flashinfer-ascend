@@ -1,6 +1,6 @@
 """Reviewed limits of the Ascend950 CSA implementation."""
 
-from flashinfer.runtime import CapabilitySpec, InputSignature
+from flashinfer.runtime import CapabilityCase, CapabilitySpec, InferenceSpec, InputSignature
 from tests.inventory import ReviewedKernel, shape_ranges
 
 
@@ -20,6 +20,10 @@ KERNELS = (
             physical_layouts=("ND",),
             specializations=(("tensor_contract", ("supported",)),),
             shape_ranges=shape_ranges(SHAPES, {dim: (size, size) for dim, size in DIMS.items()}),
+            cases=(CapabilityCase(
+                name="bf16_causal", compute_dtypes=("bfloat16",),
+                accumulator_dtypes=("float32",), causal_values=(True,),
+            ),),
         ),
         backend="catlass_dsl",
         source=("catlass_dsl", "Ascend950"),
@@ -29,6 +33,7 @@ KERNELS = (
             shapes=tuple(tuple(DIMS[dim] for dim in dims) for dims in SHAPES),
             physical_layouts=("ND",) * 9,
             specializations=(("tensor_contract", "supported"),),
+            inference=InferenceSpec(compute_dtype="bfloat16", accumulator_dtype="float32", causal=True),
         ),
     ),
 )
