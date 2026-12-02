@@ -14,7 +14,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "flashinfer-smla-csa"
-version = "0.1.0.dev0"
+version = "0.1.0.dev1"
 description = "Single-operator CATLASS DSL SMLA CSA for Ascend950"
 requires-python = ">=3.9"
 dependencies = ["ascend-catlass-dsl==2.2.1"]
@@ -23,18 +23,21 @@ license = {file = "LICENSE"}
 
 ENTRY = '''"""Standalone Python entry for the Ascend950 CSA kernel."""
 
+import torch
+
 from .operator import infer
 from .runner import run
 
 
 def smla_csa(q, ori_kv, cmp_kv, cmp_sparse_indices, cmp_topk_length,
              q_rope, ori_kv_rope, cmp_kv_rope, *, cmp_mask_mode=3,
-             cmp_ratio=1, softmax_scale=1 / 24):
-    """Run BSND CSA on Ascend950 using caller-provided valid CMP counts."""
+             cmp_ratio=1, softmax_scale=1 / 24, sinks=None, return_softmax_lse=False):
+    """Run CSA on Ascend950 using caller-provided valid CMP counts."""
     invocation = infer(locals(), None)
     out = q.new_empty(q.shape)
-    run(*invocation.inputs, out, **invocation.attributes)
-    return out
+    lse = q.new_empty(invocation.outputs[1].shape, dtype=torch.float32)
+    run(*invocation.inputs, out, lse, **invocation.attributes)
+    return out, lse
 '''
 
 

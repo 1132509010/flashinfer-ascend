@@ -1,7 +1,7 @@
 """Ascend950 CSA using the CATLASS DSL compiler."""
 
-from flashinfer.operators.attention.smla_csa.operator import DIMS, DTYPES, OPERATOR
-from flashinfer.operators.author_api import CatlassDslImplementation, DimRange, PythonKernel, Support
+from flashinfer.operators.attention.smla_csa.operator import DTYPE_SIGNATURES, OPERATOR
+from flashinfer.operators.author_api import CatlassDslImplementation, PythonKernel, Support
 from flashinfer.runtime import CapabilityCase, KernelConstraints
 
 from .runner import run
@@ -12,18 +12,17 @@ IMPLEMENTATION = CatlassDslImplementation(
     kernel_id="catlass_dsl/attention/smla_csa/Ascend950",
     target_soc="Ascend950",
     support=Support(
-        dimensions={name: DimRange(value, value) for name, value in DIMS.items()},
-        dtypes=("bfloat16", "int32"),
+        dtypes=("bfloat16", "int32", "float32", "none"),
         soc_models=("Ascend950",),
-        physical_layouts=("ND",),
         specializations=(("tensor_contract", ("supported",)),),
-        cases=(CapabilityCase(
-            name="bf16_causal", compute_dtypes=("bfloat16",),
+        cases=tuple(CapabilityCase(
+            name="bf16_causal_lse" if lse else "bf16_causal", compute_dtypes=("bfloat16",),
             accumulator_dtypes=("float32",), causal_values=(True,),
-        ),),
+            auxiliary_outputs=("softmax_lse",) if lse else (),
+        ) for lse in (False, True)),
         contiguous=True,
     ),
-    constraints=KernelConstraints(dtype_signatures=(DTYPES,)),
+    constraints=KernelConstraints(dtype_signatures=DTYPE_SIGNATURES),
     source=PythonKernel(language="catlass_dsl"),
     runner=run,
 )

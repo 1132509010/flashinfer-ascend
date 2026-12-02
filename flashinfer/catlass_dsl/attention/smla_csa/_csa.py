@@ -7,31 +7,34 @@ import torch
 from .kernels import SPARSE_MODE_RAW_CSA_CAUSAL_TOPK, _native_sparse_launch
 
 
-def run_rope_16k_topk(q, ori, cmp, ropes, indices, offsets, lengths, scale, output):
-    device = q.device
+def build_schedule(device):
     cores = torch.npu.get_device_properties(device).cube_core_num
     edge = 2048
     tail = 16384 - edge
     prefix_schedule = _causal_tile_schedule(edge, cores)
     suffix_bounds = tuple(i * tail // cores for i in range(cores + 1))
-    schedules = (
+    return (
         (0, edge, torch.tensor(prefix_schedule[0], dtype=torch.int32, device=device), prefix_schedule[1]),
         (edge, 16384, torch.tensor(suffix_bounds, dtype=torch.int32, device=device),
          ((tail + cores - 1) // cores) * 17),
     )
-    q_flat = q.view(-1, 64, 512)
-    ori_flat, cmp_flat = ori.view(-1, 1, 512), cmp.view(-1, 1, 512)
-    output = output.view_as(q_flat)
+
+
+def run_rope_16k_topk(q, ori, cmp, ropes, indices, offsets, lengths,
+                      sinks, scale, output, lse, schedules):
     for start, stop, bounds, ticks in schedules:
-        _native_sparse_launch(
-            q_flat[start:stop], ori_flat, ropes[0][start:stop], ropes[1],
-            indices[start:stop], offsets, None, None, lengths[start:stop], None, None,
-            scale, False, "TND", "TND", SPARSE_MODE_RAW_CSA_CAUSAL_TOPK,
+        _, maxima, sums = _native_sparse_launch(
+            q[start:stop], ori, ropes[0][start:stop], ropes[1],
+            indices[start:stop], offsets, None, None, lengths[start:stop], None, sinks,
+            scale, lse is not None, "TND", "TND", SPARSE_MODE_RAW_CSA_CAUSAL_TOPK,
             core_schedule=(bounds, ticks), linear_window=True,
-            cmp_key=cmp_flat, cmp_rope=ropes[2], output=output[start:stop],
+            cmp_key=cmp, cmp_rope=ropes[2], output=output[start:stop],
             compact_rope_prefix=start == 0,
         )
-    return output.view_as(q)
+        if lse is not None:
+            dst = lse[start:stop]
+            torch.log(sums.squeeze(0), out=dst)
+            dst.add_(maxima.squeeze(0))
 
 
 @lru_cache(maxsize=8)

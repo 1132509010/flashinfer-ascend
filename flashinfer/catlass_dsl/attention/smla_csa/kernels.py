@@ -4385,7 +4385,7 @@ class _SparseFlashAttentionKernel:
             wait2(self.qk_ready, qk_slot, tla.pipes.VECTOR)
         if tla.const_expr(self.direct_kv):
             self.vector.softmax_normalized(qk, valid_n, scale, p_slot)
-        elif tla.const_expr(self.special_high and full_tile and not use_sinks):
+        elif tla.const_expr(self.special_high and full_tile and (score_nz or not use_sinks)):
             self.vector.softmax_full(qk, scale, state_slot, slot, p_slot, score_nz=score_nz)
         elif tla.const_expr(not use_sinks):
             if first != 0:
@@ -6621,7 +6621,8 @@ class _SparseFlashAttentionKernel:
         query_tile = self._query_tile
         has_rope = self.has_rope
         separate_rope_credit = has_rope and not self.rope_mixed_width
-        rope_nz = has_rope and self.sparse_count >= 1024 and self.group_size == 64 and self.dtype_16 == tla.BFloat16 and not self.use_sinks
+        rope_nz = (has_rope and self.sparse_count >= 1024 and self.group_size == 64
+                   and self.dtype_16 == tla.BFloat16 and (self.rope_explicit_topk or not self.use_sinks))
         wait2 = self._wait2
         if tla.const_expr(separate_rope_credit):
             rope_credit = self.rope_credit

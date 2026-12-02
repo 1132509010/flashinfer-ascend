@@ -2,7 +2,7 @@
 
 
 CASE_PARAMETERS = ({},)
-TOLERANCES = ((0.004, 0.01),)
+TOLERANCES = ((0.004, 0.01), (0.001, 0.001))
 
 
 def sample(torch, torch_npu):
@@ -21,4 +21,5 @@ def sample(torch, torch_npu):
     ori_count = visible.clamp_max(128)
     expected = ((ori_count - counts) / (ori_count + counts)).bfloat16()
     expected = expected.view(1, n, 1, 1).expand(q.shape)
-    return (q, ori, cmp, torch_npu.npu_format_cast(indices.npu(), 2), lens.npu(), qr, kr, cr), {}, expected
+    return ((q, ori, cmp, torch_npu.npu_format_cast(indices.npu(), 2), lens.npu(), qr, kr, cr),
+            {}, (expected, torch.empty(0, dtype=torch.float32)))
