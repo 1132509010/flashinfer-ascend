@@ -1,0 +1,47 @@
+from bisect import bisect_left
+from functools import lru_cache
+from itertools import accumulate
+
+import torch
+
+from .kernels import SPARSE_MODE_RAW_CSA_CAUSAL_TOPK, _native_sparse_launch
+
+
+def run_rope_16k_topk(q, ori, cmp, ropes, indices, offsets, lengths, scale, output):
+    device = q.device
+    cores = torch.npu.get_device_properties(device).cube_core_num
+    edge = 2048
+    tail = 16384 - edge
+    prefix_schedule = _causal_tile_schedule(edge, cores)
+    suffix_bounds = tuple(i * tail // cores for i in range(cores + 1))
+    schedules = (
+        (0, edge, torch.tensor(prefix_schedule[0], dtype=torch.int32, device=device), prefix_schedule[1]),
+        (edge, 16384, torch.tensor(suffix_bounds, dtype=torch.int32, device=device),
+         ((tail + cores - 1) // cores) * 17),
+    )
+    q_flat = q.view(-1, 64, 512)
+    ori_flat, cmp_flat = ori.view(-1, 1, 512), cmp.view(-1, 1, 512)
+    output = output.view_as(q_flat)
+    for start, stop, bounds, ticks in schedules:
+        _native_sparse_launch(
+            q_flat[start:stop], ori_flat, ropes[0][start:stop], ropes[1],
+            indices[start:stop], offsets, None, None, lengths[start:stop], None, None,
+            scale, False, "TND", "TND", SPARSE_MODE_RAW_CSA_CAUSAL_TOPK,
+            core_schedule=(bounds, ticks), linear_window=True,
+            cmp_key=cmp_flat, cmp_rope=ropes[2], output=output[start:stop],
+            compact_rope_prefix=start == 0,
+        )
+    return output.view_as(q)
+
+
+@lru_cache(maxsize=8)
+def _causal_tile_schedule(rows, cores):
+    # Shape-only upper bound. Negative sentinels or explicit shorter lengths
+    # can reduce the work of a Query, so this also covers those requests.
+    prefix_work = list(accumulate(
+        (min(i, 128) + min(i, 2048) + 127) // 128 for i in range(1, rows + 1)
+    ))
+    targets = ((i * prefix_work[-1] + cores - 1) // cores for i in range(1, cores))
+    bounds = (0, *(bisect_left(prefix_work, target) + 1 for target in targets), rows)
+    prefix_work.insert(0, 0)
+    return bounds, max(prefix_work[r] - prefix_work[l] for l, r in zip(bounds, bounds[1:]))
