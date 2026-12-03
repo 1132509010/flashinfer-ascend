@@ -21,6 +21,8 @@ def check(call, device, *, batch=1, layout="BSND", with_sinks=False, want_lse=Fa
     indices = columns.expand(n, -1).clone()
     lengths = torch.arange(1, n + 1, dtype=torch.int32).clamp_max(2048)
     indices[3, :4] = torch.tensor([2, 0, 1, 1], dtype=torch.int32)
+    # Matching endpoints are insufficient to coalesce a CMP copy.
+    indices[511, 8] = 63
     lengths[2048] = 129
     indices[2048, 0] = 2000
     indices = indices.unsqueeze(0).expand(batch, -1, -1).contiguous()
@@ -46,7 +48,7 @@ def check(call, device, *, batch=1, layout="BSND", with_sinks=False, want_lse=Fa
     if want_lse:
         lse = lse.view(batch, n, 64)
     for b in sorted({0, batch - 1}):
-        for row in (0, 3, 127, 128, 2047, 2048, 2049, 8192, n - 1):
+        for row in (0, 3, 127, 128, 511, 2047, 2048, 2049, 8192, n - 1):
             start = max(0, row - 127)
             idx = indices[b, row, :int(lengths[b, row])].long().to(device)
             v = torch.cat((ori[b, start:row + 1, 0], cmp[b, idx, 0])).cpu().float()

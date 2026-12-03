@@ -9,8 +9,6 @@
 
 from __future__ import annotations
 
-import collections
-
 import torch
 import torch_npu  # noqa: F401  -- registers torch.npu
 
@@ -306,11 +304,11 @@ void csa_gather_joined(uint64_t dst_addr, uint64_t key_addr, uint64_t rope_addr,
         copy_gm_to_ubuf_align_v2(dst + 1024, rope + row * 128, 0, 16, 128, 0, 0, false, 0, 128, 1152);
         return;
     }
-    if (coalesce != 0) {
+    if (coalesce != 0 && ids[15] == ids[0] + 15) {
         const int32_t first = ids[0];
         int32_t mismatch = 0;
         #pragma unroll
-        for (int row = 1; row < 16; ++row) {
+        for (int row = 1; row < 15; ++row) {
             mismatch |= ids[row] ^ (first + row);
         }
         if (mismatch == 0) {
@@ -7539,13 +7537,7 @@ def sparse_flash_attention_kernel(
 # ---------------------------------------------------------------------------------------------
 NPU_ARCH = "--npu-arch 3510"
 
-# Bounded FIFO (cap 64) keyed by `id(value)`: an unbounded cache would keep every
-# launch's output/workspace tensors alive forever.
-_BINDING_FIFO_CAP = 64
-_BINDING_CACHE = collections.OrderedDict()
-
-
-def _tla_tensor(value, *, cache=True):
+def _tla_tensor(value):
     """Bind a torch tensor zero-copy as a 2-D dynamic-layout TLA tensor.
 
     tla 只接受 rank<=2 的绑定（实测 rank 3/4 报 "cannot derive layout
@@ -7557,23 +7549,15 @@ def _tla_tensor(value, *, cache=True):
     `cu[batch, 0]` 会取到第 `batch*numel` 个元素（越界），TND 用例因此把每条
     query 判成空行（实测：TND 1 token 的最小用例输出全 0，BSND 同形状逐位相同）。
     """
-    key = (id(value), int(value.data_ptr()))
-    hit = _BINDING_CACHE.get(key)
-    if hit is not None and hit[0] is value:
-        return hit[1]
     if value.dim() == 1:
         last = 1
     else:
         last = int(value.shape[-1]) if value.dim() else 1
     rows = int(value.numel()) // last if last else 1
-    bound = from_dlpack(
+    # Bind per call. Even a small view can retain a much larger NPU allocation.
+    return from_dlpack(
         value, layout_tag=tla.arch.RowMajor, origin_shape=(rows, last)
     ).mark_layout_dynamic()
-    if cache and value.numel() * value.element_size() <= 16 * 1024 ** 2:
-        if key not in _BINDING_CACHE and len(_BINDING_CACHE) >= _BINDING_FIFO_CAP:
-            _BINDING_CACHE.popitem(last=False)
-        _BINDING_CACHE[key] = (value, bound)
-    return bound
 
 
 _PLACEHOLDER_CACHE = {}
@@ -7589,8 +7573,7 @@ def _placeholder(device, dtype):
     guard that is closed whenever the caller passed `None`, so both the read and
     the store path are folded away (IR: 0 `%argN` references for every
     guard-closed slot).  A placeholder is therefore never dereferenced, so
-    reusing one zero buffer is bitwise equivalent.  It also keeps `id()` stable,
-    so `_BINDING_CACHE` stops accumulating one entry per call.
+    reusing one zero buffer is bitwise equivalent.
     """
     key = (str(device), dtype)
     hit = _PLACEHOLDER_CACHE.get(key)
@@ -7726,16 +7709,16 @@ class _SparseFlashAttentionLauncher:
         placeholder_32 = _placeholder(device, torch.float32)
         placeholder_i32 = _placeholder(device, torch.int32)
 
-        t_o = _tla_tensor(output, cache=False)
+        t_o = _tla_tensor(output)
         t_q = _tla_tensor(query)
         t_k = _tla_tensor(key)
         t_idx = _tla_tensor(indices)
         t_qr = _tla_tensor(query_rope if self.has_rope else placeholder_16)
         t_kr = _tla_tensor(key_rope if self.has_rope else placeholder_16)
         t_sinks = _tla_tensor(sinks if sinks is not None else placeholder_32)
-        t_max = _tla_tensor(maxima, cache=False)
-        t_sum = _tla_tensor(sums, cache=False)
-        t_ws = _tla_tensor(workspace, cache=False)
+        t_max = _tla_tensor(maxima)
+        t_sum = _tla_tensor(sums)
+        t_ws = _tla_tensor(workspace)
         t_tab = _tla_tensor(table if table is not None else placeholder_i32)
         t_cuq = _tla_tensor(cu_q if cu_q is not None else placeholder_i32)
         t_cukv = _tla_tensor(cu_kv if cu_kv is not None else placeholder_i32)
