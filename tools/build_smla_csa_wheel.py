@@ -31,7 +31,8 @@ from .runner import run
 
 def smla_csa(q, ori_kv, cmp_kv, cmp_sparse_indices, cmp_topk_length,
              q_rope, ori_kv_rope, cmp_kv_rope, *, cmp_mask_mode=3,
-             cmp_ratio=1, softmax_scale=1 / 24, sinks=None, return_softmax_lse=False):
+             cmp_ratio=1, softmax_scale=1 / 24, sinks=None, return_softmax_lse=False,
+             cu_seqlens_q=None, cu_seqlens_ori_kv=None, cu_seqlens_cmp_kv=None):
     """Run CSA on Ascend950 using caller-provided valid CMP counts."""
     invocation = infer(locals(), None)
     out = q.new_empty(q.shape)

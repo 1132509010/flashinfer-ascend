@@ -34,6 +34,19 @@ def run_rope_16k_topk(q, ori, cmp, ropes, indices, offsets, lengths,
         )
 
 
+def run_rope_varlen(q, ori, cmp, ropes, indices, boundaries, lengths, sinks, scale, output, lse):
+    # The raw CSA kernel reads the three cumulative boundaries as columns,
+    # resolves each query's sequence, and addresses CMP indices relative to it.
+    offsets = torch.stack(boundaries, dim=1)
+    _, maximum, total = _native_sparse_launch(
+        q, ori, ropes[0], ropes[1], indices, offsets, None, None, lengths, None, sinks,
+        scale, lse is not None, "TND", "TND", SPARSE_MODE_RAW_CSA_CAUSAL_TOPK,
+        cmp_key=cmp, cmp_rope=ropes[2], output=output,
+    )
+    if lse is not None:
+        lse.copy_(total.log_().add_(maximum))
+
+
 @lru_cache(maxsize=8)
 def _causal_tile_schedule(rows, cores):
     # Shape-only upper bound. Negative sentinels or explicit shorter lengths

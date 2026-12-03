@@ -1,6 +1,6 @@
 """Ascend950 CSA using the CATLASS DSL compiler."""
 
-from flashinfer.operators.attention.smla_csa.operator import DTYPE_SIGNATURES, OPERATOR
+from flashinfer.operators.attention.smla_csa.operator import DTYPE_SIGNATURES, OPERATOR, VARLEN_DTYPE_SIGNATURES
 from flashinfer.operators.author_api import CatlassDslImplementation, PythonKernel, Support
 from flashinfer.runtime import CapabilityCase, KernelConstraints
 
@@ -22,7 +22,7 @@ IMPLEMENTATION = CatlassDslImplementation(
         ) for lse in (False, True)),
         contiguous=True,
     ),
-    constraints=KernelConstraints(dtype_signatures=DTYPE_SIGNATURES),
+    constraints=KernelConstraints(dtype_signatures=DTYPE_SIGNATURES + VARLEN_DTYPE_SIGNATURES),
     source=PythonKernel(language="catlass_dsl"),
     runner=run,
 )
