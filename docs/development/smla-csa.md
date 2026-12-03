@@ -42,3 +42,6 @@ a FlashInfer installation from this repository and the matching CATLASS DSL
 runtime. The single-operator wheel exposes `from flashinfer_smla_csa import smla_csa`
 with the same tensor arguments. The backend compiles on the target device during
 the first call and uses FlashInfer's CATLASS DSL launcher.
+
+See [BSND single-operator testing](smla-csa-bsnd-test.md) for the wheel
+installation, precision check, and timing commands.

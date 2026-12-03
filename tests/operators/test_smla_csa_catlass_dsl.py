@@ -78,11 +78,12 @@ def test_smla_csa_dispatch(batch, layout, with_sinks, want_lse, use_out):
 
 @pytest.mark.real_compile
 @pytest.mark.requires_soc("Ascend950")
-@pytest.mark.parametrize("with_sinks", [False, True])
-def test_smla_csa_variable_tnd(with_sinks):
+@pytest.mark.parametrize("with_sinks,short_cmp", [(False, False), (True, False), (False, True), (True, True)])
+def test_smla_csa_variable_tnd(with_sinks, short_cmp):
     import flashinfer
 
-    q_bounds, ori_bounds, cmp_bounds = (0, 5, 143), (0, 7, 140), (0, 8, 149)
+    q_bounds, ori_bounds = (0, 5, 143), (0, 7, 140)
+    cmp_bounds = (0, 8, 138 if short_cmp else 149)
     generator = torch.Generator().manual_seed(514)
 
     def data(rows, heads, width):
@@ -96,7 +97,7 @@ def test_smla_csa_variable_tnd(with_sinks):
     lengths = torch.zeros((q.shape[0], 1), dtype=torch.int32)
     coordinates = []
     for b in range(2):
-        for pos, row in enumerate(range(q_bounds[b], q_bounds[b + 1])):
+        for row in range(q_bounds[b], q_bounds[b + 1]):
             visible = max(0, cmp_bounds[b + 1] - cmp_bounds[b] - q_bounds[b + 1] + row + 1)
             selected = torch.randperm(visible, generator=generator)
             idx[row, 0, :visible] = selected

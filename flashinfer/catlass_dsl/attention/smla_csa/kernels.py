@@ -26,6 +26,7 @@ SPARSE_MODE_DENSE = 0
 SPARSE_MODE_RAW_CSA = 2
 SPARSE_MODE_RAW_CSA_TOPK = 4
 SPARSE_MODE_RAW_CSA_CAUSAL_TOPK = 5
+SPARSE_MODE_RAW_CSA_VARLEN = 6
 SPARSE_MODE_RIGHT_DOWN_CAUSAL = 3
 
 TILE_M = 64
@@ -2788,8 +2789,10 @@ def _bounded_local(buffer, shape, capacity, offset=0, stride=None):
 #   * 设备动作按所属核放进对应 region，跨核依赖显式补 cross flag。
 # ---------------------------------------------------------------------------------------------
 @tla.jit
-def _csa_real_query(logical, mapping):
-    if tla.const_expr(mapping is None):
+def _csa_real_query(logical, mapping, indexed=False):
+    if tla.const_expr(indexed):
+        return tla.as_numeric(mapping[logical, 0])
+    elif tla.const_expr(mapping is None):
         return logical
     else:
         span, sequence, virtual_base, start = mapping
@@ -2838,17 +2841,19 @@ class _SparseFlashAttentionKernel:
         self.cmp_key = cmp_key
         self.cmp_rope = cmp_rope
         self.ori_rows = ori_rows
+        self.rope_varlen = sparse_mode == SPARSE_MODE_RAW_CSA_VARLEN
         self.raw_csa = sparse_mode in (SPARSE_MODE_RAW_CSA, SPARSE_MODE_RAW_CSA_TOPK,
-                                      SPARSE_MODE_RAW_CSA_CAUSAL_TOPK)
-        self.rope_explicit_topk = sparse_mode == SPARSE_MODE_RAW_CSA_CAUSAL_TOPK and linear_window
+                                      SPARSE_MODE_RAW_CSA_CAUSAL_TOPK, SPARSE_MODE_RAW_CSA_VARLEN)
+        self.rope_explicit_topk = self.rope_varlen or (
+            sparse_mode == SPARSE_MODE_RAW_CSA_CAUSAL_TOPK and linear_window)
         self.packed_csa = ori_rows != 0 and not self.raw_csa
         self.rope_causal_prefix = (
             compact_rope_prefix and ori_rows == 16384 and total_queries in (2047, 2048)
             and has_rope and linear_window)
         self.ragged_short_csa = (ori_rows != 0 and has_used_q and sparse_count == 256
                                  or self.rope_causal_prefix)
-        self.special_high = ori_rows != 0 and (linear_window or self.ragged_short_csa)
-        self.rope_mixed_width = (self.special_high and has_rope and (total_queries in (14336, 14337) or self.rope_causal_prefix)
+        self.special_high = ori_rows != 0 and (linear_window or self.ragged_short_csa or self.rope_varlen)
+        self.rope_mixed_width = self.rope_varlen or (self.special_high and has_rope and (total_queries in (14336, 14337) or self.rope_causal_prefix)
                             and ori_rows == 16384 and sparse_count == 2176
                             and group_size == 64 and dtype_16 == tla.BFloat16)
         self.indexed_csa = self.special_high and not has_rope
@@ -2886,7 +2891,8 @@ class _SparseFlashAttentionKernel:
             self.packed_csa and not has_rope and sparse_count >= 1024 or self.special_high
         )
         self.matmul = _SparseMatmul(
-            group_size, dtype_16, has_rope, direct_kv, self.bypass_l2, prefetch_q, linear_window or self.ragged_short_csa,
+            group_size, dtype_16, has_rope, direct_kv, self.bypass_l2, prefetch_q,
+            linear_window or self.ragged_short_csa or self.rope_varlen,
             csa=self.packed_csa or self.special_high, indexed_csa=self.indexed_csa,
             q_before_kv=self.indexed_csa and self.sparse_count >= 1024,
             rope_q_pin=self.special_high and has_rope and self.sparse_count == 2176,
@@ -3251,8 +3257,13 @@ class _SparseFlashAttentionKernel:
         cmp_key, cmp_rope = self.cmp_key, self.cmp_rope
         has_rope = self.has_rope
         kv_token = self._kv_token
-        ori_start, ori_count = self._raw_ori_window(offsets, batch, query_id + query_base)
-        cmp_base = tla.as_numeric(offsets[batch, 2])
+        if tla.const_expr(self.rope_varlen):
+            ori_start = tla.as_numeric(offsets[query_id, 0])
+            cmp_base = tla.as_numeric(offsets[query_id, 1])
+            ori_count = tla.as_numeric(offsets[query_id, 2])
+        else:
+            ori_start, ori_count = self._raw_ori_window(offsets, batch, query_id + query_base)
+            cmp_base = tla.as_numeric(offsets[batch, 2])
         row = tla.as_numeric(0)
         if column < ori_count:
             first = ori_start + column
@@ -3381,7 +3392,7 @@ class _SparseFlashAttentionKernel:
 
     @tla.jit
     def _stage_gather_l1(self, slot, query_id, column, key, key_rope, indices,
-                         cursor_begin, cursor_end, notify, rope_slot):
+                         cursor_begin, cursor_end, notify, rope_slot, offsets=None, kv_span=None):
         """Gather complete 16-row chunks and publish a shared L1 tile."""
         gather = self._gather_full_csa_l1_chunk
         pack = self._pack_csa_nope
@@ -3402,6 +3413,19 @@ class _SparseFlashAttentionKernel:
         stride, ori_rows = self.sparse_count, self.ori_rows
         explicit_topk = self.rope_explicit_topk
         query_base = 2048 if self.total_queries == 14336 else 0
+        scan_cmp_prefix = 1 if query_base == 0 and not self.rope_varlen else 0
+        if tla.const_expr(explicit_topk):
+            if tla.const_expr(self.rope_varlen):
+                if tla.const_expr(kv_span is None):
+                    ori_start = tla.as_numeric(offsets[query_id, 0])
+                    cmp_start = tla.as_numeric(offsets[query_id, 1]).to(tla.Int64)
+                else:
+                    ori_start, cmp_start = kv_span
+                cmp_key_ptr = cmp_key.ptr + cmp_start * tla.Int64(DIM_NOPE)
+                cmp_rope_ptr = cmp_rope.ptr + cmp_start * tla.Int64(DIM_ROPE)
+            else:
+                ori_start = query_id + query_base + 1 - TILE_S2
+                cmp_key_ptr, cmp_rope_ptr = cmp_key.ptr, cmp_rope.ptr
         if tla.const_expr(has_rope):
             rope_base = self.matmul.rope_tile(rope_slot).ptr
         for phase in tla.range_constexpr(2):
@@ -3410,14 +3434,15 @@ class _SparseFlashAttentionKernel:
             raw_mutex[phase].lock(pipe=tla.pipes.MTE2)
             if tla.const_expr(explicit_topk):
                 if column == 0:
-                    first = query_id + query_base + 1 - TILE_S2 + cursor
+                    first = ori_start + cursor
                     csa_gather_joined(raw_base + phase * raw_pitch, key.ptr, key_rope.ptr,
                                       indices.ptr, tla.as_numeric(0), -1 - first, tla.as_numeric(0))
                 else:
                     base = (query_id.to(tla.Int64) * tla.Int64(stride - TILE_S2)
                             + (column + cursor - TILE_S2).to(tla.Int64))
-                    csa_gather_joined(raw_base + phase * raw_pitch, cmp_key.ptr, cmp_rope.ptr,
-                                      indices.ptr + base, tla.as_numeric(0), column, tla.as_numeric(1 if query_base == 0 else 0))
+                    csa_gather_joined(raw_base + phase * raw_pitch, cmp_key_ptr,
+                                      cmp_rope_ptr, indices.ptr + base,
+                                      tla.as_numeric(0), column, tla.as_numeric(scan_cmp_prefix))
             elif tla.const_expr(self.rope_mixed_width and not self.rope_causal_prefix):
                 src_k = key.ptr
                 src_r = key_rope.ptr
@@ -3578,7 +3603,7 @@ class _SparseFlashAttentionKernel:
         gather_raw = self._gather_raw_csa_rows
         pack_joined = self._pack_csa_key_and_rope
         explicit_topk = self.rope_explicit_topk
-        query_base = 2048 if self.total_queries == 14336 else 0
+        query_base = 2048 if self.total_queries == 14336 and not self.rope_varlen else 0
         pack = self._pack_csa_nope
         pack_rope = self._pack_csa_rope
         has_rope = self.has_rope
@@ -6301,7 +6326,39 @@ class _SparseFlashAttentionKernel:
                         )
 
     @tla.jit
-    def _rope_causal_tile_rows(self, query, lengths, query_base):
+    def _run_16k_explicit_topk(self, output, query, key, indices, sinks, maxima, sums,
+                              workspace, offsets, cu_kv, lengths, scale, query_rope, key_rope):
+        if tla.const_expr(self.total_queries == 14336):
+            first, stop = self._query_range(self.block_idx)
+            full = self.run_full_csa
+            variable = self.run_compact_prefix
+            row = first
+            all_full = tla.as_numeric(1)
+            while row + 4 <= stop and all_full != 0:
+                mismatch = tla.as_numeric(0)
+                for step in tla.range_constexpr(4):
+                    mismatch = mismatch | (tla.as_numeric(lengths[row + step, 0]) ^ 2048)
+                all_full = (mismatch == 0).to(tla.Int32)
+                row = row + 4
+            while row < stop and all_full != 0:
+                all_full = (tla.as_numeric(lengths[row, 0]) == 2048).to(tla.Int32)
+                row = row + 1
+            if all_full != 0:
+                full(output, query, key, indices, sinks, maxima, sums,
+                     workspace, offsets, cu_kv, scale, query_rope, key_rope)
+            else:
+                variable(output, query, key, indices, sinks, maxima, sums, scale,
+                         query_rope, key_rope, offsets, lengths)
+        else:
+            self.run_compact_prefix(output, query, key, indices, sinks, maxima, sums, scale,
+                                    query_rope, key_rope, offsets, lengths)
+
+    @tla.jit
+    def _rope_causal_tile_rows(self, query, lengths, query_base, offsets=None):
+        if tla.const_expr(self.rope_varlen):
+            ori = tla.as_numeric(offsets[query, 2])
+            cmp = tla.as_numeric(offsets[query, 3])
+            return ori, ori + cmp
         visible = query + query_base + 1
         ori = visible if visible < TILE_S2 else tla.as_numeric(TILE_S2)
         if tla.const_expr(self.rope_explicit_topk):
@@ -6313,8 +6370,14 @@ class _SparseFlashAttentionKernel:
 
     @tla.jit
     def run_compact_prefix(self, output, query, key, indices, sinks, maxima, sums,
-                           scale, query_rope, key_rope, offsets=None, lengths=None):
-        first_q, end_q = self._query_range(self.block_idx)
+                           scale, query_rope, key_rope, offsets=None, lengths=None, mapping=None,
+                           task_range=None):
+        if tla.const_expr(task_range is not None):
+            first_q, end_q, work_ticks = task_range
+            ticks = work_ticks + 3
+        else:
+            first_q, end_q = self._query_range(self.block_idx)
+            ticks = self.queries_per_group + 3
         head_offset = tla.as_numeric(0)
         lane_start = self.subblock_idx * (TILE_S2 // AIV_COUNT)
         lane_mid = lane_start + TILE_S2 // (2 * AIV_COUNT)
@@ -6330,9 +6393,9 @@ class _SparseFlashAttentionKernel:
         load_q_part = self.matmul.load_mixed_width_q_part
         joined_rope = self.rope_mixed_width
         explicit_topk = self.rope_explicit_topk
+        varlen = self.rope_varlen
         tile_rows = self._rope_causal_tile_rows
         query_base = 2048 if explicit_topk and self.total_queries == 14336 else 0
-        ticks = self.queries_per_group + 3
         with tla.cube():
             for slot in tla.range_constexpr(3):
                 tla.cross_core_set_flag(ws_free[slot], tla.pipes.MTE2)
@@ -6349,13 +6412,15 @@ class _SparseFlashAttentionKernel:
             qk_q, pv_q = first_q, first_q
             qk_part, pv_part = tla.as_numeric(0), tla.as_numeric(0)
             qk_total, pv_total = tla.as_numeric(0), tla.as_numeric(0)
+            qk_real = first_q
             for tick in tla.range(ticks):
                 phase, total, remaining, count = (tla.as_numeric(0), tla.as_numeric(0),
                                                   tla.as_numeric(0), tla.as_numeric(0))
                 if tick >= 1 and qk_q < end_q:
                     phase = tick - 1
                     if qk_part == 0:
-                        _, qk_total = tile_rows(qk_q, lengths, query_base)
+                        qk_real = _csa_real_query(qk_q, mapping, varlen)
+                        _, qk_total = tile_rows(qk_real, lengths, query_base, offsets)
                     total = qk_total
                     remaining = total - qk_part * TILE_S2
                     count = TILE_S2 if remaining >= TILE_S2 else remaining
@@ -6364,8 +6429,8 @@ class _SparseFlashAttentionKernel:
                     if first != 0:
                         if tla.const_expr(joined_rope):
                             if qk_q == first_q:
-                                q = query_tile(query, qk_q, head_offset)
-                                qr = query_tile(query_rope, qk_q, head_offset)
+                                q = query_tile(query, qk_real, head_offset)
+                                qr = query_tile(query_rope, qk_real, head_offset)
                                 load_q_part(q, qr, qk_q % 2, pinned=True)
                                 load_q_part(q, qr, qk_q % 2, pinned=False)
                         else:
@@ -6373,28 +6438,31 @@ class _SparseFlashAttentionKernel:
                     if count == TILE_S2:
                         stage_qk(phase % 3, phase % 2, qk_q % 2, first, last, tla.as_numeric(TILE_S2),
                                  ordered=False, score_nz=True)
-                    else:
+                    elif not varlen or count > 0:
                         stage_qk(phase % 3, phase % 2, qk_q % 2, first, last, count, ordered=False)
                     if tla.const_expr(joined_rope):
                         if qk_q + 1 < end_q:
-                            next_query = query_tile(query, qk_q + 1, head_offset)
-                            next_rope = query_tile(query_rope, qk_q + 1, head_offset)
-                            if first != 0:
-                                load_q_part(next_query, next_rope, (qk_q + 1) % 2, pinned=True)
-                            if last != 0:
-                                load_q_part(next_query, next_rope, (qk_q + 1) % 2, pinned=False)
+                            if first != 0 or last != 0:
+                                next_q = _csa_real_query(qk_q + 1, mapping, varlen)
+                                next_query = query_tile(query, next_q, head_offset)
+                                next_rope = query_tile(query_rope, next_q, head_offset)
+                                if first != 0:
+                                    load_q_part(next_query, next_rope, (qk_q + 1) % 2, pinned=True)
+                                if last != 0:
+                                    load_q_part(next_query, next_rope, (qk_q + 1) % 2, pinned=False)
                     qk_part = qk_part + 1
                     if last != 0:
                         qk_q, qk_part = qk_q + 1, tla.as_numeric(0)
                 if tick >= 2 and pv_q < end_q:
                     phase = tick - 2
                     if pv_part == 0:
-                        _, pv_total = tile_rows(pv_q, lengths, query_base)
+                        _, pv_total = tile_rows(_csa_real_query(pv_q, mapping, varlen), lengths, query_base, offsets)
                     total = pv_total
                     remaining = total - pv_part * TILE_S2
                     count = TILE_S2 if remaining >= TILE_S2 else remaining
-                    stage_pv(phase % 3, count, phase % 2, output, pv_q, head_offset,
-                             first=(pv_part == 0).to(tla.Int32) * (remaining > TILE_S2).to(tla.Int32), ordered=False)
+                    if not varlen or count > 0:
+                        stage_pv(phase % 3, count, phase % 2, output, pv_q, head_offset,
+                                 first=(pv_part == 0).to(tla.Int32) * (remaining > TILE_S2).to(tla.Int32), ordered=False)
                     pv_part = pv_part + 1
                     if remaining <= TILE_S2:
                         pv_q, pv_part = pv_q + 1, tla.as_numeric(0)
@@ -6403,6 +6471,7 @@ class _SparseFlashAttentionKernel:
             gather_part, soft_part, out_part = tla.as_numeric(0), tla.as_numeric(0), tla.as_numeric(0)
             gather_ori, gather_total = tla.as_numeric(0), tla.as_numeric(0)
             soft_total, out_total = tla.as_numeric(0), tla.as_numeric(0)
+            gather_real, out_real = first_q, first_q
             for tick in tla.range(ticks):
                 phase, remaining, count = tla.as_numeric(0), tla.as_numeric(0), tla.as_numeric(0)
                 first, last, state = tla.as_numeric(0), tla.as_numeric(0), tla.as_numeric(0)
@@ -6412,24 +6481,29 @@ class _SparseFlashAttentionKernel:
                 column = gather_part * TILE_S2
                 if gather_q < end_q:
                     if gather_part == 0:
-                        gather_ori, gather_total = tile_rows(gather_q, lengths, query_base)
+                        gather_real = _csa_real_query(gather_q, mapping, varlen)
+                        gather_ori, gather_total = tile_rows(gather_real, lengths, query_base, offsets)
                     ori_count = gather_ori
                     gather_rem = gather_total - column
                     gather_count = TILE_S2 if gather_rem >= TILE_S2 else gather_rem
-                    wait3(ws_free,tick % 3,tla.pipes.MTE3)
-                    if tla.const_expr(not joined_rope):
-                        wait2(rope_credit,tick % 2,tla.pipes.MTE3)
-                    if gather_count == TILE_S2 and ori_count == TILE_S2:
-                        stage_gather_full(tick % 3, gather_q, column, key, key_rope, indices,
-                                          lane_start, lane_mid, tla.as_numeric(0), tick % 3 if joined_rope else tick % 2)
+                    if not varlen or gather_count > 0:
+                        wait3(ws_free,tick % 3,tla.pipes.MTE3)
+                        if tla.const_expr(not joined_rope):
+                            wait2(rope_credit,tick % 2,tla.pipes.MTE3)
+                        if gather_count == TILE_S2 and ori_count == TILE_S2:
+                            stage_gather_full(tick % 3, gather_real, column, key, key_rope, indices,
+                                              lane_start, lane_mid, tla.as_numeric(0),
+                                              tick % 3 if joined_rope else tick % 2, offsets)
+                        else:
+                            stage_gather(tick % 3, gather_real, column, key, indices,
+                                         lane_start, lane_mid, tla.as_numeric(0),
+                                         gather_count, ori_count, key_rope, tick % 3 if joined_rope else tick % 2, offsets)
                     else:
-                        stage_gather(tick % 3, gather_q, column, key, indices,
-                                     lane_start, lane_mid, tla.as_numeric(0),
-                                     gather_count, ori_count, key_rope, tick % 3 if joined_rope else tick % 2, offsets)
+                        gather_q = gather_q + 1
                 if tick >= 2 and soft_q < end_q:
                     phase = tick - 2
                     if soft_part == 0:
-                        _, soft_total = tile_rows(soft_q, lengths, query_base)
+                        _, soft_total = tile_rows(_csa_real_query(soft_q, mapping, varlen), lengths, query_base, offsets)
                     remaining = soft_total - soft_part * TILE_S2
                     count = TILE_S2 if remaining >= TILE_S2 else remaining
                     state = soft_q % 3
@@ -6439,17 +6513,18 @@ class _SparseFlashAttentionKernel:
                     if count == TILE_S2:
                         stage_softmax(first, count, phase % 3, state, scale, 0, phase % 2,
                                       full_tile=True, ordered=False, score_nz=True)
-                    else:
+                    elif not varlen or count > 0:
                         stage_softmax(first, count, phase % 3, state, scale, 0, phase % 2, ordered=False)
                     soft_part = soft_part + 1
                     if remaining <= TILE_S2:
                         soft_q, soft_part = soft_q + 1, tla.as_numeric(0)
                 if gather_count > 0:
                     if gather_count == TILE_S2 and ori_count == TILE_S2:
-                        stage_gather_full(tick % 3, gather_q, column, key, key_rope, indices,
-                                          lane_mid, lane_end, tla.as_numeric(1), tick % 3 if joined_rope else tick % 2)
+                        stage_gather_full(tick % 3, gather_real, column, key, key_rope, indices,
+                                          lane_mid, lane_end, tla.as_numeric(1),
+                                          tick % 3 if joined_rope else tick % 2, offsets)
                     else:
-                        stage_gather(tick % 3, gather_q, column, key, indices,
+                        stage_gather(tick % 3, gather_real, column, key, indices,
                                      lane_mid, lane_end, tla.as_numeric(1),
                                      gather_count, ori_count, key_rope, tick % 3 if joined_rope else tick % 2, offsets)
                     gather_part = gather_part + 1
@@ -6458,12 +6533,13 @@ class _SparseFlashAttentionKernel:
                 if tick >= 3 and out_q < end_q:
                     phase = tick - 3
                     if out_part == 0:
-                        _, out_total = tile_rows(out_q, lengths, query_base)
+                        out_real = _csa_real_query(out_q, mapping, varlen)
+                        _, out_total = tile_rows(out_real, lengths, query_base, offsets)
                     remaining = out_total - out_part * TILE_S2
                     count = TILE_S2 if remaining >= TILE_S2 else remaining
                     first = (out_part == 0).to(tla.Int32)
                     last = (remaining <= TILE_S2).to(tla.Int32)
-                    stage_output(first,last,count,phase % 3,out_q,head_offset,output,maxima,sums,
+                    stage_output(first,last,count,phase % 3,out_real,head_offset,output,maxima,sums,
                                  state_override=out_q % 3)
                     out_part = out_part + 1
                     if last != 0:
@@ -6647,13 +6723,20 @@ class _SparseFlashAttentionKernel:
 
     @tla.jit
     def run_full_csa(self, output, query, key, indices, sinks, maxima, sums,
-                     workspace, table, cu_kv, scale, query_rope, key_rope, mapping=None):
+                     workspace, table, cu_kv, scale, query_rope, key_rope, mapping=None, task_range=None):
         """Use an affine tile schedule for a validated full prefix on every query."""
-        first_q, end_q = self._query_range(self.block_idx // self.head_chunks)
+        if tla.const_expr(task_range is not None):
+            first_q, end_q = task_range
+        else:
+            first_q, end_q = self._query_range(self.block_idx // self.head_chunks)
         head_offset = self.block_idx % self.head_chunks * self.group_size
         tiles_per_query = self.sparse_count // TILE_S2
         active_tiles = (end_q - first_q) * tiles_per_query
-        qsteps = self.queries_per_group // tiles_per_query if self.rope_explicit_topk else self.queries_per_group
+        varlen = self.rope_varlen
+        if tla.const_expr(varlen):
+            qsteps = end_q - first_q
+        else:
+            qsteps = self.queries_per_group // tiles_per_query if self.rope_explicit_topk else self.queries_per_group
         lane_start = self.subblock_idx * (TILE_S2 // AIV_COUNT)
         lane_end = lane_start + TILE_S2 // AIV_COUNT
         lane_mid = (lane_start + lane_end) // 2
@@ -6723,27 +6806,27 @@ class _SparseFlashAttentionKernel:
                         q_slot = qk_q % 2
                         if qk_first != 0:
                             if tla.const_expr(self.rope_mixed_width):
-                                q_real = _csa_real_query(qk_q, mapping)
+                                q_real = _csa_real_query(qk_q, mapping, varlen)
                                 q_current = query_tile(query, q_real, head_offset)
                                 r_current = query_tile(query_rope, q_real, head_offset)
                                 if qk_q == first_q:
                                     load_ring_q(q_current, r_current, q_slot, pinned=True)
                                     load_ring_q(q_current, r_current, q_slot, pinned=False)
                             elif tla.const_expr(has_rope):
-                                load_q(query_tile(query, _csa_real_query(qk_q, mapping), head_offset),
-                                       query_tile(query_rope, _csa_real_query(qk_q, mapping), head_offset))
+                                load_q(query_tile(query, _csa_real_query(qk_q, mapping, varlen), head_offset),
+                                       query_tile(query_rope, _csa_real_query(qk_q, mapping, varlen), head_offset))
                             elif tla.const_expr(indexed_csa):
-                                current = query_tile(query, _csa_real_query(qk_q, mapping), head_offset)
+                                current = query_tile(query, _csa_real_query(qk_q, mapping, varlen), head_offset)
                                 if qk_q == first_q:
                                     prefetch_query(current, q_slot)
                                 prefetch_query(current, tla.as_numeric(2), tail=True)
                                 if qk_q + 1 < end_q:
-                                    prefetch_query(query_tile(query, _csa_real_query(qk_q + 1, mapping), head_offset), 1 - q_slot)
+                                    prefetch_query(query_tile(query, _csa_real_query(qk_q + 1, mapping, varlen), head_offset), 1 - q_slot)
                             else:
-                                load_q(query_tile(query, _csa_real_query(qk_q, mapping), head_offset), None)
+                                load_q(query_tile(query, _csa_real_query(qk_q, mapping, varlen), head_offset), None)
                         if tla.const_expr(self.rope_mixed_width):
                             if tile_step == 2 and qk_q + 1 < end_q:
-                                next_q = _csa_real_query(qk_q + 1, mapping)
+                                next_q = _csa_real_query(qk_q + 1, mapping, varlen)
                                 load_ring_q(query_tile(query, next_q, head_offset),
                                             query_tile(query_rope, next_q, head_offset),
                                             1 - q_slot, pinned=True)
@@ -6752,7 +6835,7 @@ class _SparseFlashAttentionKernel:
                                  q_slot, qk_first, qk_last, unit_ready=unit_ready, score_nz=rope_nz)
                         if tla.const_expr(self.rope_mixed_width):
                             if qk_last != 0 and qk_q + 1 < end_q:
-                                next_q = _csa_real_query(qk_q + 1, mapping)
+                                next_q = _csa_real_query(qk_q + 1, mapping, varlen)
                                 load_ring_q(query_tile(query, next_q, head_offset),
                                             query_tile(query_rope, next_q, head_offset),
                                             1 - q_slot, pinned=False)
@@ -6766,7 +6849,16 @@ class _SparseFlashAttentionKernel:
 
 
         with tla.vector():
+            out_real = first_q
             for q_step in tla.range(0, qsteps + 2, 1):
+                if tla.const_expr(varlen):
+                    gather_real = tla.as_numeric(0)
+                    ori_start = tla.as_numeric(0)
+                    cmp_start = tla.as_numeric(0).to(tla.Int64)
+                    if first_q + q_step < end_q:
+                        gather_real = _csa_real_query(first_q + q_step, mapping, varlen)
+                        ori_start = tla.as_numeric(table[gather_real, 0])
+                        cmp_start = tla.as_numeric(table[gather_real, 1]).to(tla.Int64)
                 for tile_step in tla.range(0, tiles_per_query, 1):
                     tick = q_step * tiles_per_query + tile_step
                     if tick < active_tiles:
@@ -6774,14 +6866,19 @@ class _SparseFlashAttentionKernel:
                         gather_col = tile_step * TILE_S2
                         gather_slot = tick % PIPELINE_SLOT_COUNT
                         if tla.const_expr(indexed_csa):
-                            stage_indices(_csa_real_query(gather_q, mapping), gather_col, indices)
+                            stage_indices(_csa_real_query(gather_q, mapping, varlen), gather_col, indices)
                         if tla.const_expr(fifo):
                             tla.cross_core_wait_flag(ws_free[0], tla.pipes.MTE3)
                         else:
                             wait3(ws_free, gather_slot, tla.pipes.MTE3)
                         if tla.const_expr(separate_rope_credit):
                             wait2(rope_credit, tick % 2, tla.pipes.MTE3)
-                        stage_gather(gather_slot, _csa_real_query(gather_q, mapping), gather_col, key, key_rope, indices, lane_start, lane_mid, tla.as_numeric(0), gather_slot if self.rope_mixed_width else tick % 2)
+                        if tla.const_expr(self.rope_varlen):
+                            stage_gather(gather_slot, gather_real, gather_col, key, key_rope, indices,
+                                         lane_start, lane_mid, tla.as_numeric(0), gather_slot,
+                                         kv_span=(ori_start, cmp_start))
+                        else:
+                            stage_gather(gather_slot, _csa_real_query(gather_q, mapping, varlen), gather_col, key, key_rope, indices, lane_start, lane_mid, tla.as_numeric(0), gather_slot if self.rope_mixed_width else tick % 2)
 
 
 
@@ -6799,7 +6896,12 @@ class _SparseFlashAttentionKernel:
                         tail_q = first_q + q_step
                         tail_col = tile_step * TILE_S2
                         tail_slot = tick % PIPELINE_SLOT_COUNT
-                        stage_gather(tail_slot, _csa_real_query(tail_q, mapping), tail_col, key, key_rope, indices, lane_mid, lane_end, tla.as_numeric(1), tail_slot if self.rope_mixed_width else tick % 2)
+                        if tla.const_expr(self.rope_varlen):
+                            stage_gather(tail_slot, gather_real, tail_col, key, key_rope, indices,
+                                         lane_mid, lane_end, tla.as_numeric(1), tail_slot,
+                                         kv_span=(ori_start, cmp_start))
+                        else:
+                            stage_gather(tail_slot, _csa_real_query(tail_q, mapping, varlen), tail_col, key, key_rope, indices, lane_mid, lane_end, tla.as_numeric(1), tail_slot if self.rope_mixed_width else tick % 2)
 
 
 
@@ -6809,8 +6911,13 @@ class _SparseFlashAttentionKernel:
                         out_pos = out_tick % tiles_per_query
                         out_first = (out_pos == 0).to(tla.Int32)
                         out_last = (out_pos == tiles_per_query - 1).to(tla.Int32)
+                        if tla.const_expr(varlen):
+                            if out_first != 0:
+                                out_real = _csa_real_query(out_q, mapping, varlen)
+                        else:
+                            out_real = _csa_real_query(out_q, mapping)
                         stage_output(out_first, out_last, TILE_S2, out_tick % PIPELINE_SLOT_COUNT,
-                                     _csa_real_query(out_q, mapping), head_offset, output, maxima, sums,
+                                     out_real, head_offset, output, maxima, sums,
                                      state_override=out_q % PIPELINE_SLOT_COUNT)
 
 
@@ -7457,37 +7564,33 @@ def sparse_flash_attention_kernel(
         use_core_bounds,
         direct_kv,
         linear_window,
-        full_window or mixed_window,
+        (full_window or mixed_window) and sparse_mode != SPARSE_MODE_RAW_CSA_VARLEN,
         cmp_key,
         cmp_rope,
         ori_rows,
         compact_rope_prefix,
     )
-    if tla.const_expr(kern.rope_explicit_topk):
-        if tla.const_expr(total_queries == 14336):
-            first, stop = kern._query_range(kern.block_idx)
-            full = kern.run_full_csa
-            variable = kern.run_compact_prefix
-            row = first
-            all_full = tla.as_numeric(1)
-            while row + 4 <= stop and all_full != 0:
-                mismatch = tla.as_numeric(0)
-                for step in tla.range_constexpr(4):
-                    mismatch = mismatch | (tla.as_numeric(used_q[row + step, 0]) ^ 2048)
-                all_full = (mismatch == 0).to(tla.Int32)
-                row = row + 4
-            while row < stop and all_full != 0:
-                all_full = (tla.as_numeric(used_q[row, 0]) == 2048).to(tla.Int32)
-                row = row + 1
-            if all_full != 0:
+    if tla.const_expr(kern.rope_varlen):
+        core = kern.block_idx
+        partial = kern.run_compact_prefix
+        full = kern.run_full_csa
+        for wave in tla.range(batch_count):
+            col = wave * 3
+            start = tla.as_numeric(core_bounds[core, col])
+            stop = tla.as_numeric(core_bounds[core + 1, col])
+            ticks = tla.as_numeric(core_bounds[core, col + 1])
+            if start < stop:
+                partial(output, query, key, indices, sinks, maxima, sums, scale,
+                        query_rope, key_rope, table, used_q, cu_kv, (start, stop, ticks))
+            start_full = tla.as_numeric(core_bounds[core, col + 2])
+            stop_full = tla.as_numeric(core_bounds[core + 1, col + 2])
+            if start_full < stop_full:
                 full(output, query, key, indices, sinks, maxima, sums,
-                     workspace, table, cu_kv, scale, query_rope, key_rope)
-            else:
-                variable(output, query, key, indices, sinks, maxima, sums, scale,
-                         query_rope, key_rope, table, used_q)
-        else:
-            kern.run_compact_prefix(output, query, key, indices, sinks, maxima, sums, scale,
-                                    query_rope, key_rope, table, used_q)
+                     workspace, table, cu_kv, scale, query_rope, key_rope, cu_kv,
+                     (start_full, stop_full))
+    elif tla.const_expr(kern.rope_explicit_topk):
+        kern._run_16k_explicit_topk(output, query, key, indices, sinks, maxima, sums,
+                                   workspace, table, cu_kv, used_q, scale, query_rope, key_rope)
     elif tla.const_expr(kern.rope_causal_prefix):
         kern.run_compact_prefix(output, query, key, indices, sinks, maxima, sums, scale,
                                 query_rope, key_rope)
@@ -7881,8 +7984,11 @@ def _native_sparse_launch(
 ):
     """Allocate outputs and workspace, then launch the configured kernel."""
     has_rope = query_rope is not None
-    raw_csa = sparse_mode in (SPARSE_MODE_RAW_CSA, SPARSE_MODE_RAW_CSA_TOPK, SPARSE_MODE_RAW_CSA_CAUSAL_TOPK)
-    if raw_csa:
+    raw_csa = sparse_mode in (SPARSE_MODE_RAW_CSA, SPARSE_MODE_RAW_CSA_TOPK,
+                              SPARSE_MODE_RAW_CSA_CAUSAL_TOPK, SPARSE_MODE_RAW_CSA_VARLEN)
+    if sparse_mode == SPARSE_MODE_RAW_CSA_VARLEN:
+        batch = core_schedule[0].shape[1] // 3
+    elif raw_csa:
         batch = int(table.shape[0]) - 1
     else:
         batch = int(query.shape[0]) if layout == "BSND" else int(cu_q.numel()) - 1
@@ -7901,7 +8007,7 @@ def _native_sparse_launch(
     core_bounds = None
     if core_schedule is not None:
         core_bounds, queries_per_group = core_schedule
-        block_dim = (core_bounds.numel() - 1) * head_chunks
+        block_dim = (core_bounds.shape[0] - 1) * head_chunks
     # kernel M = 每个 head chunk 宽度 ceil16（封顶 64）；per-AIV half = group_rows/2。
     group_rows = _head_group_rows(heads, head_chunks)
     aiv_rows = group_rows // 2
@@ -7932,7 +8038,8 @@ def _native_sparse_launch(
     qk_dim = DIM_QK if has_rope else DIM_NOPE
     workspace = torch.empty(
         (
-            1 if direct_kv or (linear_window and sparse_mode == SPARSE_MODE_RAW_CSA_CAUSAL_TOPK)
+            1 if direct_kv or sparse_mode == SPARSE_MODE_RAW_CSA_VARLEN
+            or (linear_window and sparse_mode == SPARSE_MODE_RAW_CSA_CAUSAL_TOPK)
             else block_dim * PIPELINE_SLOT_COUNT * TILE_S2,
             qk_dim,
         ),

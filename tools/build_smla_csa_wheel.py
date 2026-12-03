@@ -23,7 +23,7 @@ license = {file = "LICENSE"}
 
 ENTRY = '''"""Standalone Python entry for the Ascend950 CSA kernel."""
 
-import torch
+from flashinfer.operators.runtime import allocate_output
 
 from .operator import infer
 from .runner import run
@@ -35,8 +35,7 @@ def smla_csa(q, ori_kv, cmp_kv, cmp_sparse_indices, cmp_topk_length,
              cu_seqlens_q=None, cu_seqlens_ori_kv=None, cu_seqlens_cmp_kv=None):
     """Run CSA on Ascend950 using caller-provided valid CMP counts."""
     invocation = infer(locals(), None)
-    out = q.new_empty(q.shape)
-    lse = q.new_empty(invocation.outputs[1].shape, dtype=torch.float32)
+    out, lse = (allocate_output(spec) for spec in invocation.outputs)
     run(*invocation.inputs, out, lse, **invocation.attributes)
     return out, lse
 '''
