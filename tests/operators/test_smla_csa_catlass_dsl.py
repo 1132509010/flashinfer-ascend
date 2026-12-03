@@ -1,10 +1,10 @@
-"""Independent FP32 checks for the public CSA API on Ascend950."""
+"""Independent FP32 checks for the public CSA API on Ascend910B and Ascend950."""
 
 import pytest
 import torch
 
 
-def check(call, device, *, batch=1, layout="BSND", with_sinks=False, want_lse=False):
+def check(call, device, *, batch=1, layout="BSND", with_sinks=False, want_lse=False, use_out=False):
     import torch_npu
 
     n = 16384
@@ -32,10 +32,15 @@ def check(call, device, *, batch=1, layout="BSND", with_sinks=False, want_lse=Fa
     if layout == "TND":
         args = tuple(t.flatten(0, 1) for t in args)
     host_sinks = torch.linspace(-8, 8, 64, dtype=torch.float32) if with_sinks else None
-    out, lse = call(*args, sinks=None if host_sinks is None else host_sinks.to(device),
-                    return_softmax_lse=want_lse)
-    assert out.shape == args[0].shape
     expect_lse = ((batch, 1, n, 64) if layout == "BSND" else (1, batch*n, 64)) if want_lse else (0,)
+    buffers = {"out": (nd(torch.empty_like(args[0])),
+                       nd(torch.empty(expect_lse, dtype=torch.float32, device=device)))} if use_out else {}
+    out, lse = call(*args, sinks=None if host_sinks is None else host_sinks.to(device),
+                    return_softmax_lse=want_lse, **buffers)
+    if use_out:
+        assert out is buffers["out"][0] and lse is buffers["out"][1]
+    assert torch_npu.get_npu_format(out) == torch_npu.get_npu_format(lse) == 2
+    assert out.shape == args[0].shape
     assert tuple(lse.shape) == expect_lse and lse.dtype == torch.float32
     out = out.view_as(q)
     if want_lse:
@@ -56,13 +61,14 @@ def check(call, device, *, batch=1, layout="BSND", with_sinks=False, want_lse=Fa
 
 
 @pytest.mark.real_compile
-@pytest.mark.requires_soc("Ascend950")
-@pytest.mark.parametrize("batch,layout,with_sinks,want_lse", [
-    (1, "BSND", False, False), (1, "TND", True, True),
-    (2, "BSND", True, False), (2, "TND", False, True),
+@pytest.mark.requires_soc("Ascend910B", "Ascend950")
+@pytest.mark.parametrize("batch,layout,with_sinks,want_lse,use_out", [
+    (1, "BSND", False, False, False), (1, "TND", True, True, False),
+    (2, "BSND", True, False, True), (2, "TND", False, True, False),
+    (8, "TND", False, False, False), (8, "TND", True, True, False),
 ])
-def test_smla_csa_catlass_dsl(batch, layout, with_sinks, want_lse):
+def test_smla_csa_dispatch(batch, layout, with_sinks, want_lse, use_out):
     import flashinfer
 
-    check(lambda *args, **opts: flashinfer.smla_csa(*args, backend="catlass_dsl", **opts),
-          "npu", batch=batch, layout=layout, with_sinks=with_sinks, want_lse=want_lse)
+    check(flashinfer.smla_csa, "npu", batch=batch, layout=layout,
+          with_sinks=with_sinks, want_lse=want_lse, use_out=use_out)

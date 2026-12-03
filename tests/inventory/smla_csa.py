@@ -1,4 +1,6 @@
-"""Reviewed limits of the Ascend950 CSA implementation."""
+"""Reviewed limits for CSA on Ascend910B and Ascend950."""
+
+from dataclasses import replace
 
 from flashinfer.runtime import CapabilityCase, CapabilitySpec, InferenceSpec, InputSignature
 from tests.inventory import ReviewedKernel
@@ -34,5 +36,15 @@ KERNELS = (
             specializations=(("tensor_contract", "supported"),),
             inference=InferenceSpec(compute_dtype="bfloat16", accumulator_dtype="float32", causal=True),
         ),
+    ),
+)
+
+KERNELS += (
+    replace(
+        KERNELS[0],
+        kernel_id="cann/attention/smla_csa/Ascend910B",
+        capability=replace(KERNELS[0].capability, soc_models=("Ascend910B",)),
+        backend="cann",
+        source=None,
     ),
 )

@@ -23,18 +23,15 @@ def build_schedule(device):
 def run_rope_16k_topk(q, ori, cmp, ropes, indices, offsets, lengths,
                       sinks, scale, output, lse, schedules):
     for start, stop, bounds, ticks in schedules:
-        _, maxima, sums = _native_sparse_launch(
+        _native_sparse_launch(
             q[start:stop], ori, ropes[0][start:stop], ropes[1],
             indices[start:stop], offsets, None, None, lengths[start:stop], None, sinks,
             scale, lse is not None, "TND", "TND", SPARSE_MODE_RAW_CSA_CAUSAL_TOPK,
             core_schedule=(bounds, ticks), linear_window=True,
             cmp_key=cmp, cmp_rope=ropes[2], output=output[start:stop],
             compact_rope_prefix=start == 0,
+            lse_output=None if lse is None else lse[start:stop],
         )
-        if lse is not None:
-            dst = lse[start:stop]
-            torch.log(sums.squeeze(0), out=dst)
-            dst.add_(maxima.squeeze(0))
 
 
 @lru_cache(maxsize=8)

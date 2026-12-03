@@ -549,6 +549,33 @@ def csa_nz_online_softmax(
 ) -> None: ...
 
 
+LSE_SOURCE = r"""
+#include <stdint.h>
+#include "c_api/asc_simd.h"
+
+extern "C" __aicore__ __attribute__((always_inline))
+void csa_fused_lse(uint64_t dst_addr, uint64_t max_addr, uint64_t sum_addr) {
+    auto* dst = reinterpret_cast<__ubuf__ float*>(dst_addr);
+    auto* maxima = reinterpret_cast<__ubuf__ float*>(max_addr);
+    auto* sums = reinterpret_cast<__ubuf__ float*>(sum_addr);
+    const auto mask = asc_create_mask_b32(PAT_VL32);
+    vector_float m, s;
+    asc_loadalign(m, maxima, 0);
+    asc_loadalign(s, sums, 0);
+    asc_ln(s, s, mask);
+    asc_add(s, s, m, mask);
+    asc_storealign(dst, s, 0, mask);
+}
+"""
+
+@tla.extern(source=LSE_SOURCE)
+def csa_fused_lse(
+    dst: tla.Pointer[tla.Float32, tla.AddressSpace.ub],
+    maximum: tla.Pointer[tla.Float32, tla.AddressSpace.ub],
+    total: tla.Pointer[tla.Float32, tla.AddressSpace.ub],
+) -> None: ...
+
+
 FULL_SOFTMAX_SOURCE = r"""
 #include <cstdint>
 #include "c_api/asc_simd.h"
@@ -2161,13 +2188,13 @@ class _SparseMatmul:
         if first != 0:
             sync_q(slot, tla.pipes.MTE1, True, True)
         for step, (feature, width, bank) in enumerate((
-            (64, 96, 0), (0, 64, 2), (160, 96, 1), (-64, 64, 2),
-            (256, 96, 0), (448, 64, 2), (352, 96, 1),
+            (64, 96, 0), (0, 64, 2), (160, 96, 1), (256, 96, 0),
+            (448, 64, 2), (352, 96, 1), (-64, 64, 2),
         )):
             b_lock = self.mtx_ring_b[bank]
             b_ptr = self.l0b_ptrs[0] + bank * 96 * n
-            if tla.const_expr(step in (0, 1, 3, 5)):
-                pin = (0, 1, -1, 2, -1, 3, -1)[step]
+            if tla.const_expr(step in (0, 1, 4, 6)):
+                pin = (0, 1, -1, -1, 3, -1, 2)[step]
                 a_ptr = self.l0a_pins[pin]
                 if tla.const_expr(pin < 2):
                     a_lock = self.mtx_ring_pin[pin]
@@ -2181,7 +2208,7 @@ class _SparseMatmul:
                 a_lock = self.mtx_ring_a[1]
             a = tla.make_tensor(a_ptr, tla.make_layout_with_tag((m, width), dtype, tla.arch.zN))
             b = tla.make_tensor(b_ptr, tla.make_layout_with_tag((width, n), dtype, tla.arch.nZ))
-            if tla.const_expr(step == 3):
+            if tla.const_expr(step == 6):
                 src_a, src_b = qr, kr
             else:
                 src_a = tla.get_tile(q, tla.make_coord(0, feature), tla.make_shape(m, width))
@@ -2192,7 +2219,7 @@ class _SparseMatmul:
                 b = tla.make_tensor(b_ptr, tla.make_layout_with_tag((width, valid_n), dtype, tla.arch.nZ))
             if tla.const_expr(step == 2):
                 self._sync_q(slot, tla.pipes.MTE1, False, True)
-            if tla.const_expr(step in (0, 1, 3, 5)):
+            if tla.const_expr(step in (0, 1, 4, 6)):
                 if first != 0:
                     a_lock.lock(pipe=tla.pipes.MTE1)
                     tla.copy(a, src_a)
@@ -2217,7 +2244,7 @@ class _SparseMatmul:
             b_lock.lock(pipe=tla.pipes.CUBE)
             tla.mmad(score, a, b, init_c=(step == 0), unit_flag=0b00)
             b_lock.unlock(pipe=tla.pipes.CUBE)
-            if tla.const_expr(step in (0, 1, 3, 5)):
+            if tla.const_expr(step in (0, 1, 4, 6)):
                 if last != 0:
                     a_lock.unlock(pipe=tla.pipes.CUBE)
             else:
@@ -3032,14 +3059,23 @@ class _SparseFlashAttentionKernel:
         # asc_lock(PIPE_MTE3,7)）。
         mtx_o = self.vector.mtx_o
         mtx_o.lock(pipe=tla.pipes.VECTOR)
-        tla.copy(
-            self.vector._state_flat(self.lse_max_state, 0),
-            self.vector._state_flat(self.vector.sm_max_tb, state_slot),
-        )
-        tla.copy(
-            self.vector._state_flat(self.lse_sum_state, 0),
-            self.vector._state_flat(self.vector.sm_sum_tb, state_slot),
-        )
+        if tla.const_expr(self.rope_explicit_topk):
+            with tla.vec.func(mode="simd"):
+                csa_fused_lse(
+                    self.lse_max_state.ptr,
+                    self.vector.sm_max_tb.ptr + state_slot * self.vec_m,
+                    self.vector.sm_sum_tb.ptr + state_slot * self.vec_m,
+                )
+                tla.local_mem_bar(tla.params.MemType.VEC_STORE, tla.params.MemType.VEC_LOAD)
+        else:
+            tla.copy(
+                self.vector._state_flat(self.lse_max_state, 0),
+                self.vector._state_flat(self.vector.sm_max_tb, state_slot),
+            )
+            tla.copy(
+                self.vector._state_flat(self.lse_sum_state, 0),
+                self.vector._state_flat(self.vector.sm_sum_tb, state_slot),
+            )
         mtx_o.unlock(pipe=tla.pipes.VECTOR)
         src_layout = tla.make_layout(
             tla.make_shape(1, self.vector.tile_vec_m),
@@ -3053,13 +3089,14 @@ class _SparseFlashAttentionKernel:
                 src_layout,
             ),
         )
-        tla.copy(
-            sum_token,
-            tla.make_tensor(
-                self.lse_sum_state.ptr,
-                src_layout,
-            ),
-        )
+        if tla.const_expr(not self.rope_explicit_topk):
+            tla.copy(
+                sum_token,
+                tla.make_tensor(
+                    self.lse_sum_state.ptr,
+                    src_layout,
+                ),
+            )
         mtx_o.unlock(pipe=tla.pipes.MTE3)
 
     # --- _kv_token：按存储布局取一条物理 KV 行 --------------------------------------------
@@ -4238,6 +4275,26 @@ class _SparseFlashAttentionKernel:
         return batch, kv_length, kv_end, sparse_end, is_query_active
 
     # --- _init_query_state：初始化 Query 的 softmax 状态与可选 sink ---------------------
+    @tla.jit
+    def _load_rope_sinks(self, sinks):
+        if tla.const_expr(self.rope_mixed_width and self.use_sinks):
+            cached = self.vector._state_flat(self.sink_state, 0)
+            layout = tla.make_layout(tla.make_shape(self.vec_m), tla.make_stride(1))
+            tla.copy(tla.make_tensor(cached.ptr, layout),
+                     tla.make_tensor(sinks.ptr + self.subblock_idx * self.vec_m, layout))
+            tla.pipe_barrier(tla.pipes.ALL)
+
+    @tla.jit
+    def _init_rope_query_state(self, sinks, head_offset, count, state_slot):
+        if tla.const_expr(self.rope_mixed_width and self.use_sinks):
+            cached = self.vector._state_flat(self.sink_state, 0)
+            state = self.vector._state_flat(self.vector.sm_max_tb, state_slot)
+            layout = tla.make_layout(tla.make_shape(self.vec_m), tla.make_stride(1))
+            tla.copy(tla.make_tensor(state.ptr, layout), tla.make_tensor(cached.ptr, layout))
+            self._fill_softmax_sum_one(state_slot)
+        else:
+            self._init_query_state(sinks, head_offset, count, state_slot)
+
     @tla.jit
     def _init_query_state(self, sinks, head_offset, count, state_slot):
         """Initialize a Query's softmax state and optional sink."""
@@ -6271,7 +6328,7 @@ class _SparseFlashAttentionKernel:
         rope_credit = ws_free[:2] if self.rope_mixed_width else self.rope_credit
         stage_qk, stage_pv = self._stage_qk_l1, self._stage_pv
         stage_softmax, stage_output = self._stage_softmax, self._stage_output
-        init_state, load_q, query_tile = self._init_query_state, self.matmul.load_q, self._query_tile
+        init_state, load_q, query_tile = self._init_rope_query_state, self.matmul.load_q, self._query_tile
         load_q_part = self.matmul.load_mixed_width_q_part
         joined_rope = self.rope_mixed_width
         explicit_topk = self.rope_explicit_topk
@@ -6286,6 +6343,7 @@ class _SparseFlashAttentionKernel:
                 tla.cross_core_set_flag(rope_credit[0], tla.pipes.MTE1)
                 tla.cross_core_set_flag(rope_credit[1], tla.pipes.MTE1)
         with tla.vector():
+            self._load_rope_sinks(sinks)
             tla.cross_core_set_flag(self.qk_free[0], tla.pipes.VECTOR)
             tla.cross_core_set_flag(self.qk_free[1], tla.pipes.VECTOR)
             tla.cross_core_set_flag(self.pv_free, tla.pipes.VECTOR)
@@ -6614,7 +6672,7 @@ class _SparseFlashAttentionKernel:
         stage_qk = self._stage_qk_l1
         stage_pv = self._stage_pv
         stage_softmax = self._stage_softmax
-        init_state = self._init_query_state
+        init_state = self._init_rope_query_state
         stage_output = self._stage_output
         load_q = self.matmul.load_q
         load_ring_q = self.matmul.load_mixed_width_q_part
@@ -6646,6 +6704,7 @@ class _SparseFlashAttentionKernel:
                 tla.cross_core_set_flag(rope_credit[0], tla.pipes.MTE1)
                 tla.cross_core_set_flag(rope_credit[1], tla.pipes.MTE1)
         with tla.vector():
+            self._load_rope_sinks(sinks)
             tla.cross_core_set_flag(self.qk_free[0], tla.pipes.VECTOR)
             if tla.const_expr(fifo):
                 tla.cross_core_set_flag(self.qk_free[0], tla.pipes.VECTOR)
@@ -7413,6 +7472,12 @@ def sparse_flash_attention_kernel(
             variable = kern.run_compact_prefix
             row = first
             all_full = tla.as_numeric(1)
+            while row + 4 <= stop and all_full != 0:
+                mismatch = tla.as_numeric(0)
+                for step in tla.range_constexpr(4):
+                    mismatch = mismatch | (tla.as_numeric(used_q[row + step, 0]) ^ 2048)
+                all_full = (mismatch == 0).to(tla.Int32)
+                row = row + 4
             while row < stop and all_full != 0:
                 all_full = (tla.as_numeric(used_q[row, 0]) == 2048).to(tla.Int32)
                 row = row + 1
@@ -7829,6 +7894,7 @@ def _native_sparse_launch(
     cmp_rope=None,
     output=None,
     compact_rope_prefix=False,
+    lse_output=None,
 ):
     """Allocate outputs and workspace, then launch the configured kernel."""
     has_rope = query_rope is not None
@@ -7863,16 +7929,20 @@ def _native_sparse_launch(
     # 核内按 (2*head_chunks, 32) 的宽行切分落盘，元素总数与
     # (total, head_chunks*64) 完全一致；宿主再还原成 (total, heads) 语义。
     stats_rows = total * head_chunks * 2
-    max_out = torch.empty(
-        (stats_rows, aiv_rows),
-        dtype=torch.float32,
-        device=query.device,
-    )
-    sum_out = torch.empty(
-        (stats_rows, aiv_rows),
-        dtype=torch.float32,
-        device=query.device,
-    )
+    if lse_output is not None:
+        max_out = lse_output.view(stats_rows, aiv_rows)
+        sum_out = max_out
+    else:
+        max_out = torch.empty(
+            (stats_rows, aiv_rows),
+            dtype=torch.float32,
+            device=query.device,
+        )
+        sum_out = torch.empty(
+            (stats_rows, aiv_rows),
+            dtype=torch.float32,
+            device=query.device,
+        )
 
     sink_view = None if sinks is None else sinks.view(heads, 1)
     # Each core reuses its three workspace slots across pipeline ticks.
